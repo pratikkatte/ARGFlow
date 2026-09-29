@@ -103,9 +103,28 @@ def test_replicate_seeds_and_optional_full_ancestry(tmp_path):
 @pytest.mark.parametrize('setting,value', [
     ('num_samples', 3), ('mutation_rate', -1), ('seed', 2**32-1),
     ('mutation_rate', 'nan'), ('record_full_arg', 'yes'), ('mutation_rtae', 1e-7),
+    ('ancestry_model', 'unknown'), ('ancestry_discrete_genome', 'false'),
+    ('write_pairwise_coalescence', 0), ('replicate_start', -1), ('replicate_start', 50000),
 ])
 def test_invalid_config(tmp_path, setting, value):
     path = tmp_path/'config.yaml'
     path.write_text(yaml.safe_dump({setting: value}))
     with pytest.raises(ValueError):
         sim.load_config(path)
+
+
+def test_continuous_smc_prime_and_offset_replicate(tmp_path):
+    path=tmp_path/'config.yaml'
+    path.write_text(yaml.safe_dump(dict(num_samples=4,sequence_length=10000,
+        ancestry_model='smc_prime',ancestry_discrete_genome=False,
+        write_pairwise_coalescence=False,replicate_start=3,output_dir='out')))
+    sim.main(['--config',str(path)])
+    root=tmp_path/'out'/sim.DEFAULTS['dataset_name']; rep=root/'rep3'
+    assert not (root/'rep0').exists() and not (rep/'tcoalmap').exists()
+    meta=json.loads((rep/'metadata.json').read_text())
+    assert meta['ancestry_seed']==300042 and meta['mutation_seed']==300043
+    assert meta['files']['pairwise_coalescence_directory'] is None
+    full=tskit.load(rep/f"{sim.DEFAULTS['dataset_name']}.full.trees")
+    boundaries=np.array(list(full.breakpoints()))[1:-1]
+    assert len(boundaries)>0 and np.all(boundaries!=np.floor(boundaries))
+    assert meta['parameters']['ancestry_model']=='smc_prime'

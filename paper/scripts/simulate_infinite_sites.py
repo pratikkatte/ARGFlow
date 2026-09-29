@@ -20,6 +20,8 @@ DEFAULTS = {
     'mutation_rate': 1e-7, 'recombination_rate': 5e-8, 'sequence_length': 2000,
     'seed': 42, 'contig_id': '1', 'output_dir': '../datasets',
     'record_full_arg': True,
+    'ancestry_model': 'hudson', 'ancestry_discrete_genome': True,
+    'replicate_start': 0, 'write_pairwise_coalescence': True,
 }
 
 
@@ -34,12 +36,12 @@ def load_config(path):
         raise ValueError('unknown settings: ' + ', '.join(sorted(map(str, unknown))))
     config = {**DEFAULTS, **supplied}
     for key, minimum in [('num_replicates', 1), ('num_samples', 2),
-                         ('sequence_length', 1), ('seed', 1)]:
+                         ('sequence_length', 1), ('seed', 1), ('replicate_start', 0)]:
         if type(config[key]) is not int or config[key] < minimum:
             raise ValueError(f'{key} must be an integer >= {minimum}')
     if config['num_samples'] % 2:
         raise ValueError('num_samples counts haplotypes and must be even')
-    if config['seed'] + (config['num_replicates']-1)*100000 + 1 >= 2**32:
+    if config['seed'] + (config['replicate_start']+config['num_replicates']-1)*100000 + 1 >= 2**32:
         raise ValueError('replicate seeds exceed the msprime seed range')
     for key in ('population_size', 'mutation_rate', 'recombination_rate'):
         try:
@@ -56,6 +58,11 @@ def load_config(path):
         raise ValueError('dataset_name must be a filename stem without directories')
     if type(config['record_full_arg']) is not bool:
         raise ValueError('record_full_arg must be true or false')
+    if config['ancestry_model'] not in ('hudson', 'smc_prime'):
+        raise ValueError('ancestry_model must be hudson or smc_prime')
+    for key in ('ancestry_discrete_genome', 'write_pairwise_coalescence'):
+        if type(config[key]) is not bool:
+            raise ValueError(f'{key} must be true or false')
     contig = config['contig_id']
     if (isinstance(contig, bool) or not isinstance(contig, (str, int))
             or not str(contig) or any(c.isspace() for c in str(contig))):
@@ -88,13 +95,15 @@ def write_vcf_and_position_map(ts, vcf_path, map_path, contig_id):
 
 def simulate(config):
     name = config['dataset_name']
-    for rep in range(config['num_replicates']):
+    for rep in range(config['replicate_start'], config['replicate_start'] + config['num_replicates']):
         seed = config['seed'] + rep*100000
         ancestry = msprime.sim_ancestry(
             samples=config['num_samples']//2, ploidy=2,
             population_size=config['population_size'],
             sequence_length=config['sequence_length'],
-            recombination_rate=config['recombination_rate'], discrete_genome=True,
+            recombination_rate=config['recombination_rate'],
+            model=config['ancestry_model'],
+            discrete_genome=config['ancestry_discrete_genome'],
             record_full_arg=config['record_full_arg'], random_seed=seed,
         )
         # Continuous mutation positions enforce infinite sites. The nucleotide
@@ -113,14 +122,15 @@ def simulate(config):
         ts.dump(directory / f'{name}.trees')
         shifted = write_vcf_and_position_map(
             ts, directory/f'{name}.vcf', directory/f'{name}.positions.tsv', config['contig_id'])
-        tcdir = directory/'tcoalmap'
-        tcdir.mkdir(exist_ok=True)
-        samples = list(ts.samples())
-        for i, first in enumerate(samples):
-            for j in range(i+1, len(samples)):
-                with (tcdir/f'{name}_spls{i}-{j}.tc').open('w') as handle:
-                    for tree in ts.trees():
-                        print(*tree.interval, tree.tmrca(first, samples[j]), sep='\t', file=handle)
+        if config['write_pairwise_coalescence']:
+            tcdir = directory/'tcoalmap'
+            tcdir.mkdir(exist_ok=True)
+            samples = list(ts.samples())
+            for i, first in enumerate(samples):
+                for j in range(i+1, len(samples)):
+                    with (tcdir/f'{name}_spls{i}-{j}.tc').open('w') as handle:
+                        for tree in ts.trees():
+                            print(*tree.interval, tree.tmrca(first, samples[j]), sep='\t', file=handle)
         simulation = {}
         for provenance in ts.provenances():
             record = json.loads(provenance.record)
@@ -153,7 +163,8 @@ def simulate(config):
                         'num_sites': ts.num_sites, 'num_mutations': ts.num_mutations},
             'files': {'vcf': f'{name}.vcf', 'ground_truth_trees': f'{name}.trees',
                       'position_map': f'{name}.positions.tsv',
-                      'pairwise_coalescence_directory': 'tcoalmap'},
+                      'pairwise_coalescence_directory': ('tcoalmap' if config['write_pairwise_coalescence'] else None),
+                      'full_ancestry': f'{name}.full.trees' if config['record_full_arg'] else None},
         }
         (directory/'metadata.json').write_text(json.dumps(metadata, indent=2)+'\n')
         print(f'{directory}: {ts.num_sites} SNPs, {ts.num_trees} trees; '

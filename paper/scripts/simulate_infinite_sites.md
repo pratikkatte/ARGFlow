@@ -44,6 +44,23 @@ and output directory. Samples are haplotypes, with two per diploid individual.
 Output paths are relative to the YAML file, and each replicate gets `rep<i>/`.
 Rerunning an identical dataset name overwrites matching output files.
 
+Ancestry defaults remain the standard coalescent with recombination (`hudson`)
+and integer recombination coordinates. For continuous SMC′ event pretraining, use:
+
+```yaml
+ancestry_model: smc_prime
+ancestry_discrete_genome: false
+record_full_arg: true
+write_pairwise_coalescence: false
+replicate_start: 0
+```
+
+`replicate_start` shifts both replicate directory numbers and seed allocation:
+replicate `i` uses ancestry seed `seed + 100000*i` and mutation seed one greater.
+It defaults to zero. `write_pairwise_coalescence` defaults to true; disabling it
+omits the quadratic pairwise exports and records a null directory in metadata.
+These ancestry settings are independent of continuous mutation positions.
+
 Outputs are `.trees`, `.vcf`, `.positions.tsv`, `metadata.json`, and pairwise
 coalescence times in `tcoalmap/`. With `record_full_arg: true`, an additional
 `.full.trees` file holds the unsimplified, unmutated ancestry.
