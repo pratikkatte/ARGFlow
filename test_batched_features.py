@@ -32,7 +32,7 @@ def test_features(device, obs, pair_features):
                   Action("M", 2), Action("M", 1), Action("M", 0), Action("M", 3),
                   Action("M", 4), Action("C", 0, 1), Action("C", 1, 2)):
             states.append(states[-1].step(a))
-    build = FeatureBuilder(obs, device, K, S, pair_features)
+    build = FeatureBuilder(obs, device, K, pair_features=pair_features)
     f = build(BatchedState.from_states(states, device, K, S))
     expected = pack(states, "cpu", pair_features)
     assert f.active.all()
@@ -67,7 +67,7 @@ def test_inactive_rows():
     start = State.initial(obs)
     terminal = start.step(Action("C", 0, 1))
     batch = BatchedState.from_states([start, terminal, start], "cpu", 3, 2)
-    f = FeatureBuilder(obs, "cpu", 3, 2)(replace(batch, overflow=torch.tensor([False, False, True])))
+    f = FeatureBuilder(obs, "cpu", 3)(replace(batch, overflow=torch.tensor([False, False, True])))
     assert f.active.tolist() == [True, False, False]
     assert not f.compatible[1:].any() and not f.links[1:].any() and not f.eligible[1:].any()
     assert all(torch.isfinite(t).all() for t in vars(f).values())

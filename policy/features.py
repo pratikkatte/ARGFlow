@@ -9,8 +9,6 @@ import numpy as np
 
 from environment import bits
 
-# Python 3.9 compatibility.
-_count = getattr(int, "bit_count", lambda n: bin(n).count("1"))
 N_GLOBAL = 21
 N_LINE = 8
 N_TOKEN = 18
@@ -25,12 +23,12 @@ def _neighbors(targets, positions, length):
         left = targets[j-1] if j else 0
         right = targets[j+1] if j+1 < len(targets) else 0
         pos = positions[j]
-        size = _count(mask)
+        size = mask.bit_count()
         out.append((size, left, right, (
             pos / length,
             (pos - (positions[j-1] if j else 0)) / length,
             ((positions[j+1] if right else length) - pos) / length,
-            _count(mask & left) / size, _count(mask & right) / size)))
+            (mask & left).bit_count() / size, (mask & right).bit_count() / size)))
     return out
 
 
@@ -42,7 +40,7 @@ def _static(o, segs):
     tokens, weights, site_ids = [], [], []
     material = sum(r-l for l, r, _ in segs)
     for l, r, x in segs:
-        size, span = _count(x), r-l
+        size, span = x.bit_count(), r-l
         desc, root = size/n, float(x == o.full)
         tokens.append((0., l/L, r/L, span/L, desc, root) + (0.,)*12)
         weights.append(span/material)
@@ -50,10 +48,10 @@ def _static(o, segs):
         for j in range(bisect_left(pos, l), bisect_left(pos, r)):
             y = targets[j]
             count, prev, nxt, near = data[j]
-            inter = _count(x & y)
+            inter = (x & y).bit_count()
             tokens.append((1., l/L, r/L, span/L, desc, root,
                            count/n, inter/size, inter/count, float(x == y), 0.,
-                           _count(x & prev)/size, _count(x & nxt)/size, *near))
+                           (x & prev).bit_count()/size, (x & nxt).bit_count()/size, *near))
             weights.append(1. / m)
             site_ids.append(j+1)
     first, last = segs[0][0], segs[-1][1]
@@ -152,7 +150,7 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
         o = s.obs
         n, m, L, k = o.n, o.m, o.length, len(s.lineages)
         pos, targets = o.positions, o.targets
-        full, rem = (1 << n)-1, _count(s.pending)
+        full, rem = o.full, s.pending.bit_count()
         data = _neighbors(targets, pos, L)
         eligible, presenters = s.eligible, {}
         line_base = len(lines)
@@ -163,7 +161,7 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
         pending_bytes.extend((s.pending << 1).to_bytes((m+8)//8, "little"))
         for i, mat in enumerate(s.material):
             segs = mat.segments
-            initial = initial and len(segs) == 1 and segs[0][0] == 0 and segs[0][1] == L and _count(segs[0][2]) == 1
+            initial = initial and len(segs) == 1 and segs[0][0] == 0 and segs[0][1] == L and segs[0][2].bit_count() == 1
             index = line_base+i
             slots.append(b*max_lines+i)
             size = m + len(segs)
@@ -174,11 +172,11 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
             sites.append(ids)
             offsets.append(base)
             owner.append(len(token))
-            active = _count(s.pending & (mat.inside | mat.outside))
+            active = (s.pending & (mat.inside | mat.outside)).bit_count()
             present = mat.matches & s.pending
             for j in bits(present):
                 presenters[j] = index
-            lines.append(shape + (math.log1p(active), math.log1p(_count(present))))
+            lines.append(shape + (math.log1p(active), math.log1p(present.bit_count())))
         # The bin layout is compact even when every lineage has eight links
         # or more. Keep the same C, R, M order as State.menu.
         total = [float(len(s.coalescences)), 0., 0.]

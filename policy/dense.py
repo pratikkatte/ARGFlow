@@ -49,7 +49,7 @@ class DensePolicy:
         x = encoder.norm(x)
         return x[:, 0], x[:, 1:]
 
-    def _heads(self, f):
+    def _heads(self, f, need_value):
         model = self.model
         keep = self.slots <= f.counts[:, None]
         summary, x = self._encode(model.encoder, f, keep)
@@ -61,17 +61,15 @@ class DensePolicy:
         features = model.action(ctx)
         p = self.left.numel()
         bins = model.breakpoint(features[:, p:p+self.K].contiguous())
-        flow = summary
-        if model.flow_encoder is not None:
-            flow = self._encode(model.flow_encoder, f, keep)[0]
-        elif model.flow_mode == 'detached':
-            flow = flow.detach()
-        value = model.flow_head(torch.cat((flow, f.globals), -1)).squeeze(-1)
+        value = None
+        if need_value:
+            flow = self._encode(model.flow_encoder, f, keep)[0] if model.flow_encoder is not None else summary
+            value = model.flow_value(flow, f).masked_fill(~f.active, 0.)
         return model.event(summary), model.choices(features), bins, value
 
-    def __call__(self, f):
+    def __call__(self, f, *, need_value=True):
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.amp):
-            event, choice, bins, value = self._heads(f)
+            event, choice, bins, value = self._heads(f, need_value)
 
         # Constant rates cancel within each event, but affect event selection.
         links = f.links.double()
@@ -86,10 +84,4 @@ class DensePolicy:
         split = _normalize(bins.double() + widths.double().log(), widths > 0)
         menu = torch.cat((c, (r.unsqueeze(-1) + split).flatten(1), m), 1)
 
-        initial, prior = f.flow_features.unbind(1)
-        value = value.double()
-        if self.model.flow_prior:
-            value = value + prior
-        if self.model.flow_mode == 'source':
-            value = value * initial
-        return menu.masked_fill(~f.active[:, None], -torch.inf), value.masked_fill(~f.active, 0.)
+        return menu.masked_fill(~f.active[:, None], -torch.inf), value

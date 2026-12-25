@@ -100,6 +100,18 @@ class Policy(nn.Module):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
 
+    def flow_value(self, summary, features):
+        """Apply the same flow head and prior to sparse and dense features."""
+        if self.flow_mode == 'detached':
+            summary = summary.detach()
+        value = self.flow_head(torch.cat((summary, features.globals), 1)).squeeze(1).double()
+        initial, prior = features.flow_features.unbind(1)
+        if self.flow_prior:
+            value = value + prior
+        if self.flow_mode == 'source':
+            value = value * initial
+        return value
+
     def _heads(self, p):
         summary, x = self.encoder(p)
         state, kind, left, right = p.candidate.unbind(1)
@@ -110,13 +122,8 @@ class Policy(nn.Module):
         event = self.event(summary)
         choice = self.choices(features).gather(1, kind[:, None]).squeeze(1)
         bins = self.breakpoint(features)
-        f = summary
-        if self.flow_encoder is not None:
-            f = self.flow_encoder(p)[0]
-        elif self.flow_mode == 'detached':
-            f = f.detach()
-        value = self.flow_head(torch.cat((f, p.globals), dim=1)).squeeze(1)
-        return event, choice, bins, value
+        flow = self.flow_encoder(p)[0] if self.flow_encoder is not None else summary
+        return event, choice, bins, self.flow_value(flow, p)
 
     def forward(self, states):
         device = next(self.parameters()).device
@@ -142,10 +149,4 @@ class Policy(nn.Module):
         logp = (p_choice+p_event[state, kind])[idx] + p_bin
         menu = logp.new_full((len(states)*p.max_menu,), -torch.inf)
         menu.index_copy_(0, slot, logp)
-        initial, prior = p.flow_features.unbind(1)
-        H = value.double()
-        if self.flow_prior:
-            H = H + prior
-        if self.flow_mode == 'source':
-            H = H * initial
-        return menu.view(len(states), p.max_menu), H
+        return menu.view(len(states), p.max_menu), value

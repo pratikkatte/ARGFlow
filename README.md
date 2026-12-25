@@ -43,7 +43,7 @@ The default file is beside `fit.py`. A relative `--config` path starts in the di
 | `training.log_every` | Report progress and write a metrics row every N updates and at the final or paused update. Zero disables routine training output, the metrics file and gradient probes. |
 | `training.probe_every` | Optional comparison of SubTB and TB gradients every N updates. Positive values add diagnostic rows to the metrics file. The default is zero. |
 
-See [config.yaml](config.yaml) for model width, depth, feature switches, learning rates, replay ranking, and logging. The optional `evaluation` section is used only by the S4 benchmark. Training accepts other observation files and never needs simulated truth.
+See [config.yaml](config.yaml) for model width, depth, feature switches, learning rates, replay ranking, and logging. Training accepts other observation files and runs without the optional `evaluation` section or simulated truth.
 
 ### CUDA execution and memory
 

@@ -63,7 +63,7 @@ class TensorRollout:
         self.grow, self.wide = grow, None
         self.compiled = compiled
         device = self.device = next(model.parameters()).device
-        self.builder = FeatureBuilder(obs, device, K, S, model.pair_features, model.mutation_base)
+        self.builder = FeatureBuilder(obs, device, K, pair_features=model.pair_features)
         self.policy = DensePolicy(model, obs, device, K)
         self.initial = BatchedState.initial(obs, batch, device, K, S)
         self.state = BatchedState.initial(obs, batch, device, K, S)
@@ -90,7 +90,7 @@ class TensorRollout:
     def _advance(self):
         state = self.state
         f = self.builder(state)
-        lp, _ = self.policy(f)
+        lp, _ = self.policy(f, need_value=False)
         rows = self.rows
         active = f.active
         # Check the entire legal support, including interior padding holes.
@@ -384,7 +384,11 @@ class TensorTrace:
                 if not tq.isfinite().all():
                     raise ValueError('Unsupported action in tensor replay')
             def combine(x, y):
-                length = max(x.shape[1], y.shape[1])
-                return torch.cat((F.pad(x, (0, length-x.shape[1])), F.pad(y, (0, length-y.shape[1]))))
+                gap = y.shape[1] - x.shape[1]
+                if gap > 0:
+                    x = F.pad(x, (0, gap))
+                elif gap < 0:
+                    y = F.pad(y, (0, -gap))
+                return torch.cat((x, y))
             q, k, v, mask = map(combine, (q, k, v, mask), (tq, tk, tv, tm))
         return q, k, v, mask, groups, sum(p.size for p in batch)

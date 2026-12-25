@@ -61,8 +61,12 @@ def test_dense_matches_sparse(device, sites, flow):
             head.reset_parameters()
     model.to(device)
     dense = DensePolicy(model, obs, device, K)
-    f = FeatureBuilder(obs, device, K, S, mutation_base=mode)(state)
+    f = FeatureBuilder(obs, device, K)(state)
     lp, values = dense(f)
+    with torch.no_grad():
+        sampled, unused = dense(f, need_value=False)
+    assert unused is None
+    torch.testing.assert_close(sampled, lp)
     sparse, target = model(states[:-1])
     keep = _support(states, K).to(device)
     assert torch.isneginf(lp[~keep]).all() and values[-1] == 0.

@@ -1,6 +1,6 @@
 """Chronological ordered histories. Retain all physical events including invisible ones."""
 import math
-from dataclasses import dataclass,asdict
+from dataclasses import dataclass
 from environment import State,Observation,Action,bits
 
 
@@ -49,11 +49,6 @@ class Episode:
     def unpack(cls,d,observations):
         return cls(observations[d['name']],tuple(Action(*a) for a in d['actions']),
                    d['log_reward'],d['log_behavior'],d['source'])
-
-
-def integrated(h,kappa,m,rate):
-    """Log K for one unordered subset (sum over all orderings)."""
-    return math.log(h)+(m*math.log(kappa) if m else 0)+math.lgamma(m+1)-(m+1)*math.log(rate)
 
 
 def timed_joint(obs,events):

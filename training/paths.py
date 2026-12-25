@@ -134,12 +134,12 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=
             for o,a,w,p,x in zip(observations,actions,reward,behavior,is_prior)]
 
 
-def rescore(model,batch,oracle=None,chunk=512,*,scores=None):
+def rescore(model,batch,*,chunk=512,scores=None):
     """Return on-device trajectories and the number of scored states.
 
     Sparse rescoring deduplicates equal states. Tensor traces retain visits.
     """
-    if scores is not None and scores.trace is not None and oracle is None:
+    if scores is not None and scores.trace is not None:
         if scores.trace.runner.model is not model:
             raise ValueError('Tensor trace belongs to a different policy')
         return scores.trace.rescore(batch,chunk)
@@ -147,7 +147,7 @@ def rescore(model,batch,oracle=None,chunk=512,*,scores=None):
     shape=(len(batch),max(p.size for p in batch))
     idx=np.zeros(shape,np.int64)
     cached_rows, cached_choices = [], []
-    cached = scores.index if scores is not None and oracle is None else {}
+    cached = scores.index if scores is not None else {}
     sel=np.zeros(shape,np.int64)
     width=np.zeros(shape)
     weight=np.zeros(shape)
@@ -210,5 +210,4 @@ def rescore(model,batch,oracle=None,chunk=512,*,scores=None):
         values=torch.cat(chunks)
         return values.new_zeros(idx.size).scatter(0,indices,values).reshape(shape)
     q=restore(qflat)-tensor(width)
-    v=restore(vflat) if oracle is None else tensor(np.array([oracle(s) for s in states],dtype=float)[idx])
-    return q,tensor(weight),v,tensor(valid),tensor(groups),len(states)+len(cached)
+    return q,tensor(weight),restore(vflat),tensor(valid),tensor(groups),len(states)+len(cached)

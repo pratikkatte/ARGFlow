@@ -34,13 +34,13 @@ def stats(x):
     w,z=normalize(x)
     squares=np.sum(w*w)
     u=np.sort(w)[::-1]
-    return dict(n=len(x),log_sum=logsumexp(x),log_sum_sq=logsumexp(2*x),log_z=z,
-                ess=1/squares,ess_frac=1/(len(w)*squares),largest=u[0],
-                top1=u[:math.ceil(.01*len(x))].sum(),top3_sq=(u[:3]**2).sum()/squares,
-                k=pareto_k(x),logw_var=x.var(ddof=1),underflows=int((w==0).sum()))
+    return w,dict(n=len(x),log_sum=logsumexp(x),log_sum_sq=logsumexp(2*x),log_z=z,
+                  ess=1/squares,ess_frac=1/(len(w)*squares),largest=u[0],
+                  top1=u[:math.ceil(.01*len(x))].sum(),top3_sq=(u[:3]**2).sum()/squares,
+                  k=pareto_k(x),logw_var=x.var(ddof=1),underflows=int((w==0).sum()))
 
 
-def check_manifest(d,s,a,stage,rep,spec):
+def check_manifest(d,s,a,rep,spec):
     m=load(d/"banks"/f"bank_{rep:02d}.json")
     raw=d/"banks"/f"bank_{rep:02d}.jsonl.gz"
     top=m["top_draws"]
@@ -110,15 +110,16 @@ def collect_bank(job, spec, sources, rep):
     """Read and validate the bank once, then score the same draws under both estimators."""
     s,a,stage=job
     d=folder("eval",s,a,stage)
-    marker,x,draws=check_manifest(d,s,a,stage,rep,spec)
+    marker,x,draws=check_manifest(d,s,a,rep,spec)
     counts=np.array([len(draw.breakpoints) for draw in draws])
-    weights={"direct": np.full(N,1./N), "SNIS": normalize(x)[0]}
+    snis,summary=stats(x)
+    weights={"direct": np.full(N,1./N), "SNIS": snis}
     recon,pmf,tm=check_recon(d,s,a,stage,rep,marker,weights,counts,sources)
     scores=uncertainty_metrics(GENEALOGY,draws,weights)
     for row in recon:
         row.update(scores[row["estimator"]])
     keys=["checked","menu_rows","rescored","top_checked","max_target_error","max_logq_error","sample_seconds","seconds"]
-    bank=dict(seed=s,arm=a,stage=stage,device=spec["device"],rep=rep,**stats(x),**{k:marker[k] for k in keys})
+    bank=dict(seed=s,arm=a,stage=stage,device=spec["device"],rep=rep,**summary,**{k:marker[k] for k in keys})
     return x,bank,recon,pmf,tm
 
 
@@ -147,7 +148,7 @@ def collect(job, pool):
         bio.extend(recon)
         pmfs.append(pmf)
         times.append(tm)
-    pooled=stats(np.concatenate(all_x))
+    _,pooled=stats(np.concatenate(all_x))
     df=pd.DataFrame(rows)
     zs=np.exp(df.log_z-pooled["log_z"])
     np.testing.assert_allclose(zs.mean(),1.,atol=1e-11,rtol=0)

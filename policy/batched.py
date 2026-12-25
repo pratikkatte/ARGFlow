@@ -31,11 +31,9 @@ class FeatureBuilder:
     Candidate columns are upper-triangular pairs, splitting lineages and sites.
     Segment tokens precede site tokens. Absent tokens have zero pooling weight.
     """
-    def __init__(self, obs, device, K, S, pair_features=True, mutation_base="unit"):
+    def __init__(self, obs, device, K, *, pair_features=True):
         if obs.n > 16:
             raise ValueError("Dense bit-count lookup supports at most 16 haplotypes")
-        if mutation_base not in ("unit", "physical"):
-            raise ValueError("Unknown mutation base")
         self.obs = obs
         self.pair_features = pair_features
         self.i, self.j = torch.triu_indices(K, K, 1, device=device)
@@ -113,7 +111,8 @@ class FeatureBuilder:
         covered = (hits > 0) & (pos < state.right.gather(-1, idx))
         x = state.bits.gather(-1, idx).masked_fill(~covered, 0)
         pending = state.pending[:, None, :]
-        present = (x == self.targets) & pending
+        matches = x == self.targets
+        present = matches & pending
         shared = x & self.targets
         inside = (shared != 0) & pending
         outside = (shared != x) & pending
@@ -129,7 +128,7 @@ class FeatureBuilder:
         inter = self.pop[shared]
         relations = torch.stack((
             self.mutation[:, 0].expand_as(sizes), inter/sizes, inter/self.sizes,
-            (x == self.targets).float(), pending.expand_as(x).float(),
+            matches.float(), pending.expand_as(x).float(),
             self.pop[x & self.prev]/sizes, self.pop[x & self.next]/sizes
         ), -1)
         sites = torch.cat((covered[..., None].float(), geometry, relations,
@@ -147,19 +146,20 @@ class FeatureBuilder:
         span = state.right - state.left
         material = span.sum(-1)
         lengths = live.sum(-1)
-        exposure = span.masked_fill(state.bits == o.full, 0).sum((1, 2))
+        complete = state.bits == o.full
+        exposure = span.masked_fill(complete, 0).sum((1, 2)).double()
         active = (exposure > 0) & ~state.overflow
         links = (last-first-1).clamp_min(0) if o.rho else torch.zeros_like(first)
         k = state.counts.double()
         pairs = k*(k-1)/2
         recombination = links.sum(-1).double()*o.rho
         hazard = pairs + recombination
-        mutation = exposure.double()*o.kappa
+        mutation = exposure*o.kappa
         rate = hazard + mutation
 
         size = self.pop[state.bits]
         segments = torch.stack((state.left/L, state.right/L, span/L, size/o.n,
-                                (state.bits == o.full).float()), -1)
+                                complete.float()), -1)
         sites, site_weight, counts, compatible, eligible, presenters = self._sites(state, starts, segments)
         covered, pending, present = counts
         compatible = compatible & (self.j < state.counts[:, None]) & active[:, None]
@@ -181,7 +181,7 @@ class FeatureBuilder:
         legal = compatible.sum(-1).double()
         dynamic = torch.stack((
             k.log1p(), rem.log1p(), rem/max(1, o.m), available.log1p(), available/rem.clamp_min(1),
-            hazard.log1p(), rate.log1p(), exposure.double().log1p(), exposure.double()/(o.n*L),
+            hazard.log1p(), rate.log1p(), exposure.log1p(), exposure/(o.n*L),
             legal/pairs.clamp_min(1), recombination/hazard.clamp_min(1), hazard/rate.clamp_min(1),
             legal.log1p()
         ), 1)

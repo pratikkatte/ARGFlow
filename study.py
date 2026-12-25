@@ -56,9 +56,9 @@ def folder(kind,seed,a,stage):
     return fit_directory(OUT / paths[kind], paths, seed, a)
 
 
-def save(name, rows, allow_na=False):
+def save(name, rows):
     df = pd.DataFrame(rows)
-    if df.empty or (not allow_na and df.isna().any().any()) or np.isinf(df.select_dtypes("number")).any().any():
+    if df.empty or df.isna().any().any() or np.isinf(df.select_dtypes("number")).any().any():
         raise ValueError("Invalid table "+name)
     tmp = OUT/(name+".tmp")
     df.to_csv(tmp,index=False)
