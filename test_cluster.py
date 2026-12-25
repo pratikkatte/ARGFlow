@@ -12,6 +12,7 @@ import yaml
 
 import sample
 from configuration import CONFIG, load_config, prefer_conda_packages, training_settings
+from evaluation.run import evaluation_plan, validate_inputs
 from training.engine import configure
 
 
@@ -61,7 +62,7 @@ def test_config_rejects_mistakes(tmp_path):
     path.write_text(yaml.safe_dump(bad))
     with pytest.raises(ValueError, match="lam"):
         load_config(path)
-    settings = dict(training_settings(sample.SEEDS[0]), batch=8, replay=2, explore=0)
+    settings = dict(training_settings(sample.SEEDS[0]), batch=8, replay=2, capacity=256, explore=0)
     for setting in [dict(rollout_backend="unknown"), dict(lam=1.1), dict(replay_top_fraction=.001), dict(replay=8),
                     dict(objective="invalid"), dict(explore=7), dict(tb_weight=.01),
                     dict(flow="invalid"), dict(accum=0), dict(decay_steps=0),
@@ -102,10 +103,54 @@ def test_slurm_array(tmp_path):
     assert run.returncode != 0 and "invalid choice" in run.stderr
 
 
-def test_frozen_inputs():
-    ref = json.loads((sample.ROOT / 'reference/e51.json').read_text())
-    assert sample.sha(sample.OBS) == ref['observation']
-    assert sample.sha(sample.TRUTH) == ref['truth']
+@pytest.mark.parametrize("panel,other,reference", [("S4", "S5", "e51.json"), ("S5", "S4", "s5.json")])
+def test_frozen_inputs(panel, other, reference, tmp_path):
+    data = sample.ROOT / "data"
+    obs = data / panel / "test.jsonl"
+    truth = data / panel / "truth/test.jsonl"
+    ref = json.loads((sample.ROOT / "reference" / reference).read_text())
+    assert sample.sha(obs) == ref["observation"]
+    assert sample.sha(truth) == ref["truth"]
+    validate_inputs(obs, truth)
+
+    with pytest.raises(ValueError):
+        validate_inputs(obs, data / other / "truth/test.jsonl")
+
+    # A matching panel name alone cannot identify the frozen genealogy.
+    changed = json.loads(truth.read_text())
+    changed["events"][0]["dt"] *= 2
+    replacement = tmp_path / panel / "truth/test.jsonl"
+    replacement.parent.mkdir(parents=True)
+    replacement.write_text(json.dumps(changed))
+    with pytest.raises(ValueError):
+        validate_inputs(obs, replacement)
+
+
+def test_named_evaluation_uses_trained_panel(tmp_path, monkeypatch):
+    cfg = load_config()
+    cfg.update(output_dir=str(tmp_path), seeds=[11, 12], variant="default",
+               observation="data/S5/test.jsonl", run="experiment")
+    monkeypatch.setattr("configuration.load_config", lambda: cfg)
+    for seed in cfg["seeds"]:
+        saved = training_settings(seed, config=cfg)
+        saved.update(data="data/S4/test.jsonl", steps=777)
+        fit = Path(saved["out"])
+        fit.mkdir(parents=True)
+        (fit / "sources.json").write_text("{}")
+        (fit / "config.json").write_text(json.dumps(saved))
+
+    out, plan = evaluation_plan()
+    assert out == tmp_path / cfg["paths"]["runs"] / "experiment"
+    assert plan["observation"] == "data/S4/test.jsonl"
+    assert plan["truth"] == "data/S4/truth/test.jsonl"
+    assert plan["updates"] == 777
+    assert plan["evaluation"] == cfg["evaluation"]
+    assert cfg["observation"] == "data/S5/test.jsonl"
+
+    saved["data"] = "data/S5/test.jsonl"
+    (fit / "config.json").write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="Inconsistent observations"):
+        evaluation_plan()
 
 
 def test_cpu_resume_and_replay(tmp_path):

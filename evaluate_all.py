@@ -5,7 +5,8 @@ import subprocess
 import sys
 import time
 
-from configuration import ROOT, evaluation_plan, fit_directory
+from configuration import ROOT, fit_directory
+from evaluation.run import evaluation_plan, validate_inputs
 
 OUT, PLAN = evaluation_plan()
 
@@ -36,8 +37,9 @@ def launch(script, *args):
 
 def run(workers, wait, device):
     ready(wait)
+    panel, _ = validate_inputs(ROOT / PLAN['observation'], ROOT / PLAN['truth'])
     spec = PLAN['evaluation']
-    print(time.ctime(), 'Inference on', device, 'with', spec['banks'] * spec['draws'],
+    print(time.ctime(), 'Inference for', panel['name'], 'on', device, 'with', spec['banks'] * spec['draws'],
           'histories per model', flush=True)
     scorer = launch('bio_scale', '--workers', '2', '--wait')
     try:

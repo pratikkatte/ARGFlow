@@ -3,8 +3,10 @@ import hashlib
 import json
 import numpy as np
 import pandas as pd
+import yaml
 
-from configuration import ROOT, evaluation_plan, fit_directory
+from configuration import CONFIG, ROOT, fit_directory
+from evaluation.run import evaluation_plan
 
 OUT, PLAN = evaluation_plan()
 SEEDS, STAGES = PLAN["seeds"], list(PLAN["stages"])
@@ -20,6 +22,31 @@ def load(path):
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def analysis_sources(spec):
+    """Accept a different active panel without relaxing checks on the rest of the YAML."""
+    engines = spec["engines"]
+    expected = {"config.yaml": sha(CONFIG)}
+    if engines["config.yaml"] != expected["config.yaml"]:
+        # Reconstruct only the observation scalar. Preserve all other settings and comments.
+        raw = CONFIG.read_bytes().decode()
+        node = next(v for k, v in yaml.compose(raw).value if k.value == "observation")
+        start, end = node.start_mark.index, node.end_mark.index
+        saved = raw[:start] + raw[start:end].replace(node.value, PLAN["observation"]) + raw[end:]
+        expected["config.yaml"] = hashlib.sha256(saved.encode()).hexdigest()
+
+    # Before run-specific panel selection, this sampler and scorer only used S4.
+    # These hashes are for reading finished banks, never for resuming sampling.
+    legacy = "1a405c26a849571a38a9c2a5781118e67a01b116485cf45a006e44f7bce6cd5b"
+    if (engines.get("sample.py") == legacy and "evaluation/run.py" not in engines
+            and PLAN["observation"] == "data/S4/test.jsonl"):
+        expected["sample.py"] = legacy
+        expected["bio_scale.py"] = "d5f37bf709252dfcc0b446d70a10b997cf029eaafa7c4c9fca855cc21e0aac7e"
+    for name, digest in engines.items():
+        if (expected.get(name) or sha(ROOT / name)) != digest:
+            raise ValueError(f"Sampler source changed {name}")
+    return expected
 
 
 def folder(kind,seed,a,stage):

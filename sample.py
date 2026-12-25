@@ -16,8 +16,9 @@ import math
 import multiprocessing
 import time
 
-from configuration import (ROOT, evaluation_plan, fit_directory, training_settings,
+from configuration import (ROOT, fit_directory, training_settings as configured_training_settings,
                            check_training_sources, prefer_conda_packages, training_identity)
+from evaluation.run import evaluation_plan, validate_inputs
 
 if __name__ == '__main__':
     prefer_conda_packages()
@@ -37,7 +38,7 @@ PATHS = PLAN['paths']
 TRAIN = OUT/PATHS['train']
 EVAL = OUT/PATHS['eval']
 OBS = ROOT/PLAN['observation']
-TRUTH = ROOT/'data/S4/truth/test.jsonl'
+TRUTH = ROOT/PLAN['truth']
 SEEDS, ARMS = PLAN['seeds'], list(PLAN['arms'])
 STEP = PLAN['updates']
 EVAL_SPEC = PLAN['evaluation']
@@ -66,6 +67,14 @@ def eval_dir(seed, arm):
     return fit_directory(EVAL, PATHS, seed, arm)
 
 
+def training_settings(seed, device=None):
+    settings = configured_training_settings(seed)
+    settings.update(PLAN['arms'][settings['variant']], data=PLAN['observation'])
+    if device is not None:
+        settings['device'] = device
+    return settings
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -80,21 +89,22 @@ def protocol(seed, arm, device=DEVICE):
     if seed not in SEEDS or arm not in ARMS:
         raise ValueError('Unregistered training run')
     old = json.loads((ROOT/'reference/e51.json').read_text())
-    if (sha(OBS),sha(TRUTH)) != (old['observation'],old['truth']):
-        raise ValueError('Input mismatch')
+    validate_inputs(OBS, TRUTH)
     ck = checkpoint(seed, arm)
     launch = ck.parent.with_name(ck.parent.name + '.inputs.json')
     stamp = json.loads(launch.read_text())
     if json.loads((ck.parent/'sources.json').read_text())!=stamp:
         raise ValueError('Training provenance mismatch')
     check_training_sources(stamp)
-    # Tuned policies must match their own training code. Independent S4
+    if stamp.get(PLAN['observation']) != sha(OBS):
+        raise ValueError(f'Observation differs from the training manifest for {ck}')
+    # Tuned policies must match their own training code. Independent
     # scoring code is checked against the frozen benchmark implementation.
     sources = {k: sha(ROOT/k) for k in old['engines']}
     for path, digest in sources.items():
         if path != 'sample.py' and digest != stamp.get(path, old['engines'][path]):
             raise ValueError(f'Inference code mismatch at {path}')
-    sources.update({name: sha(ROOT/name) for name in ('config.yaml', 'configuration.py')})
+    sources.update({name: sha(ROOT/name) for name in ('config.yaml', 'configuration.py', 'evaluation/run.py')})
     # Validate the training device separately from the inference device.
     recorded = json.loads((ck.parent/'config.json').read_text())
     if recorded['device'] not in ('cpu','cuda'):

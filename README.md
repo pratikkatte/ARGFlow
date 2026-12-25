@@ -110,9 +110,15 @@ sbatch --dependency="afterok:${job%%;*}" evaluate.sbatch
 
 For a short test, use `sbatch --array=0 train.sbatch --stop 50 --test-dir smoke`.
 
-## S4 benchmark evaluation
+## Benchmark evaluation
 
-The evaluation and analysis scripts read the repository's `config.yaml`. They require the supplied S4 observation and its matching simulated genealogy. The trainer integrates waiting times and inference samples them conditionally.
+Use the same run name for both commands. For example, to evaluate a completed run named `s5` on a GPU, run the following from the project directory.
+
+```bash
+ARGFLOW_RUN=s5 python -u evaluate_all.py --device cuda && ARGFLOW_RUN=s5 python -u analyze.py
+```
+
+The scripts use the seeds, variant, paths and evaluation settings in `config.yaml`. They read the observation and training settings from each completed fit's `config.json`. The run name can be any label. All selected fits must agree on the dataset and training settings. For an observation at `data/S5/test.jsonl`, the matching genealogy belongs at `data/S5/truth/test.jsonl`. Both files must contain one record with the same name. The trainer integrates waiting times and inference samples them conditionally.
 
 The default budget is **1,024 histories per model**. For 512 per model, leave `evaluation.banks` at 2 and set `evaluation.draws` to 256. The rollout batch of 128 is independent of the training batch. Two banks retain the between-bank diagnostics, but those estimates are noisy. Use this budget for quick comparisons. Rare extreme weights can be absent, so avoid comparing these ESS estimates directly with the earlier 20 × 8,192 benchmark.
 
@@ -127,7 +133,26 @@ One CUDA worker runs the policy, samples actions and rescores proposal probabili
 
 Evaluation checks every seed in the YAML. Completed fits from the previous ICML release can be evaluated with new evaluation settings. Keep their training settings, code, input data and complete training directory. When changing inference settings or devices, archive existing evaluation outputs first, including the configured evaluation directory and summary CSVs. The sampler refuses to mix protocols in one directory.
 
-The sampler checks support, likelihood and selected proposal densities. It checks S4 inputs and independent scoring code against the hashes in `reference/e51.json`. Policy code must match its own training run.
+The sampler checks support, likelihood and selected proposal densities. It checks S4 inputs and independent scoring code against the hashes in `reference/e51.json` and S5 inputs against `reference/s5.json`. The policy code and observation must match the training manifest. Keep the evaluation settings and code fixed when reusing saved banks. Analysis can read completed banks from the earlier S4 evaluator and accepts a change to the YAML observation path if the original run's panel reproduces the saved configuration hash.
+
+### Pairwise TMRCA uncertainty
+
+After sampling and scoring have finished, run just the analysis command to refresh the tables on CPU. For example, these commands reuse the saved S4 and S5 histories.
+
+```bash
+ARGFLOW_RUN=gpu-v2 python -u analyze.py
+ARGFLOW_RUN=s5 python -u analyze.py
+```
+
+For each bank, `analyze.py` uses equal weights for direct sampling and normalized importance weights for SNIS. For every haplotype pair and genomic position it forms equal-tailed empirical intervals at 50%, 80%, 90% and 95%. It gives each pair equal weight and weights genomic intervals by their length in base pairs.
+
+- `coverage_50` through `coverage_95` give the fraction of true TMRCAs inside the corresponding intervals, including the endpoints.
+- `width_50` through `width_95` give the mean interval widths in coalescent units (2 Ne generations).
+- `tmrca_crps` is the continuous ranked probability score in the same units. Lower values indicate a better distributional prediction.
+
+The terminal and `biology_summary.csv` show means of the individual bank scores for each estimator. `reconstruction.csv` retains one row per estimator per bank. In `per_fit.csv` and `summary.csv`, the unprefixed uncertainty columns describe SNIS and the `direct_` columns describe direct sampling. Repeated banks for one simulated genealogy measure sampling variation. Assess calibration across independent simulated genealogies.
+
+### Output files
 
 The run directory contains the following tables.
 

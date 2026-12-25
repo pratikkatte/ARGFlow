@@ -1,4 +1,4 @@
-"""Compare direct sampling and importance-weighted S4 reconstructions.
+"""Compare direct sampling and importance-weighted reconstructions.
 
 Within each bank, method B uses all draws directly and method C reweights
 those same draws with raw self-normalized importance weights. These method
@@ -28,13 +28,14 @@ for variable in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS',
 import numpy as np
 
 import biology
-from configuration import ROOT as HERE, evaluation_plan, fit_directory
+from configuration import ROOT as HERE, fit_directory
+from evaluation.run import evaluation_plan, validate_inputs
 from importance import normalize
 
 
 OUT, PLAN = evaluation_plan()
 OBS = HERE / PLAN['observation']
-TRUTH = HERE / 'data/S4/truth/test.jsonl'
+TRUTH = HERE / PLAN['truth']
 SEEDS, ARMS = tuple(PLAN['seeds']), tuple(PLAN['arms'])
 N, REPS = PLAN['evaluation']['draws'], PLAN['evaluation']['banks']
 
@@ -81,7 +82,6 @@ def evaluate(truth, draws, weights):
             overlap = np.maximum(0, np.minimum(end, b) - np.maximum(start, a))
             agreement += np.sum((tree_id == classes[tree]) * overlap * mass) / length
 
-        # The S4 universe has 56 possible proper nonsingleton clades.
         # Include all true clades even if the bank contains none of them.
         true_labels = np.array([sorted(c) for c in truth.clades])
         labels = np.array([sorted(c) for c in clades])
@@ -188,10 +188,10 @@ def protocol(root, seed, arm):
             or spec['stage'] != 'final' or spec['step'] != PLAN['updates']
             or spec['truth'] != digest(TRUTH) or spec['observation'] != digest(OBS)
             or spec['prefixes'] != [N] or spec['keys'] != keys):
-        raise ValueError(f'Sampler protocol differs from the S4 biological task in {seed}/{arm}')
+        raise ValueError(f'Sampler protocol differs from the biological task for {OBS} in {seed}/{arm}')
     sources = {os.path.relpath(p, HERE): digest(p) for p in (
         OBS, TRUTH, HERE/'config.yaml', HERE/'configuration.py', path, Path(__file__).resolve(),
-        HERE/'biology.py', HERE/'importance.py',
+        HERE/'biology.py', HERE/'importance.py', HERE/'evaluation/run.py',
         HERE/'simulation/hudson.py', HERE/'evaluation/calibration.py')}
     return sources, spec['keys'], spec['checkpoint']
 
@@ -211,15 +211,13 @@ def eval_dir(parent, seed, arm):
 
 
 def score_all(parent, wait, workers):
-    obs, actual = json.loads(OBS.read_text()), json.loads(TRUTH.read_text())
-    if actual['name'] != obs['name']:
-        raise ValueError('Observation and truth names differ')
+    obs, actual = validate_inputs(OBS, TRUTH)
     truth = biology.project(obs, actual['events'])
     roots = {(s, a): eval_dir(parent, s, a) for s in SEEDS for a in ARMS}
     pending = {(s, a, i) for s, a in roots for i in range(REPS)}
     results = []
     protocols = {}
-    print(f'S4 biological scoring started for {len(pending)} banks with {workers} workers',
+    print(f'Biological scoring for {obs["name"]} started for {len(pending)} banks with {workers} workers',
           flush=True)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         while pending:

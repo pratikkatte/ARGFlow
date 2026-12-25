@@ -7,20 +7,27 @@ import gzip
 import json
 import math
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 from scipy.spatial.distance import pdist
-from study import PLAN,ROOT,SEEDS,ARMS,STAGES,N,REPS,T,load,sha,folder,save
+import biology
+from study import PLAN,ROOT,SEEDS,ARMS,STAGES,N,REPS,T,load,sha,folder,save,analysis_sources
 from configuration import check_training_sources
+from evaluation.run import validate_inputs
+from evaluation.uncertainty import UNCERTAINTY_FIELDS, uncertainty_metrics
 from importance import normalize
 from pareto_tail import pareto_k
 
 EVAL = PLAN["evaluation"]
 OBS = ROOT / PLAN["observation"]
-PANEL = load(OBS)
+TRUTH = ROOT / PLAN["truth"]
+PANEL, ACTUAL = validate_inputs(OBS, TRUTH)
+GENEALOGY = biology.project(PANEL, ACTUAL["events"])
 SITES = len(PANEL["positions"])
 PAIRS = np.triu_indices(len(PANEL["genotypes"]), k=1)
+DIRECT_FIELDS = ["direct_" + k for k in UNCERTAINTY_FIELDS]
 
 
 def stats(x):
@@ -48,28 +55,32 @@ def check_manifest(d,s,a,stage,rep,spec):
         or m["rescored"]!=regular+sum((i//batch)%stride!=0 for i in top) or m["menu_rows"]<=0
         or m["max_target_error"]>1e-7 or len(top)!=n_top):
         raise ValueError("Invalid bank or proposal audit "+str(raw))
-    values,counts=[],[]
+    values,draws=[],[]
     with gzip.open(raw,'rb') as f:
         for i,line in enumerate(f):
             r=json.loads(line)
             if r["draw"]!=i or r["logw"]!=r["log_reward"]-r["log_q"] or r["jumps"]!=len(r["events"])+SITES:
                 raise ValueError("Corrupt draw "+str(raw))
             values.append(r["logw"])
-            counts.append(sum(e["kind"]=="R" for e in r["events"]))
+            draws.append(biology.project(PANEL, r["events"]))
     x=np.asarray(values)
     if len(x)!=N or np.argsort(-x,kind="stable")[:n_top].tolist()!=top:
         raise ValueError("Incomplete history or top verification set")
-    return m,x,np.array(counts)
+    return m,x,draws
 
 
-def check_recon(d,s,a,stage,rep,m,x,counts):
+def check_recon(d,s,a,stage,rep,m,weights,counts,sources):
     bio=d/"bio"
     b=load(bio/f"bank_{rep:02d}.json")
     tags=dict(seed=s,arm=a,rep=rep,n=N)
     if b["inputs"]!=dict(**tags,bank=m["sha256"],sources=b["inputs"]["sources"]):
         raise ValueError("Reconstruction manifest mismatch")
-    for rel,digest in b["inputs"]["sources"].items():
-        if sha(ROOT/rel)!=digest:
+    recorded=b["inputs"]["sources"]
+    for rel in ("config.yaml", "bio_scale.py", os.path.relpath(d/"protocol.json",ROOT)):
+        if rel not in recorded:
+            raise ValueError("Missing reconstruction source "+rel)
+    for rel,digest in recorded.items():
+        if (sources.get(rel) or sha(ROOT/rel))!=digest:
             raise ValueError("Reconstruction source changed "+rel)
     if [r["method"] for r in b["rows"]]!=["B","C"]:
         raise ValueError("Missing estimator")
@@ -81,20 +92,37 @@ def check_recon(d,s,a,stage,rep,m,x,counts):
         file=bio/f"{code}_{rep}_{N}.npz"
         if sha(file)!=b["arrays"][file.name]:
             raise ValueError("Reconstruction array checksum mismatch")
-        w=np.full(N,1./N) if code=="B" else normalize(x)[0]
+        estimator="direct" if code=="B" else "SNIS"
+        w=weights[estimator]
         np.testing.assert_allclose(np.sum(w*counts),r["count_mean"],rtol=1e-10)
         with np.load(file) as z:
             pmf=z["count_pmf"]
             np.testing.assert_allclose(pmf,np.bincount(counts,weights=w,minlength=len(pmf)),atol=1e-11)
             tm=z["tmrca"][PAIRS]
-        row=dict(r,arm=a,stage=stage,estimator="direct" if code=="B" else "SNIS")
+        row=dict(r,arm=a,stage=stage,estimator=estimator)
         row.pop("method")
         rows.append(row)
     # The second estimator is self-normalized importance sampling.
     return rows,pmf,tm
 
 
-def collect(job):
+def collect_bank(job, spec, sources, rep):
+    """Read and validate the bank once, then score the same draws under both estimators."""
+    s,a,stage=job
+    d=folder("eval",s,a,stage)
+    marker,x,draws=check_manifest(d,s,a,stage,rep,spec)
+    counts=np.array([len(draw.breakpoints) for draw in draws])
+    weights={"direct": np.full(N,1./N), "SNIS": normalize(x)[0]}
+    recon,pmf,tm=check_recon(d,s,a,stage,rep,marker,weights,counts,sources)
+    scores=uncertainty_metrics(GENEALOGY,draws,weights)
+    for row in recon:
+        row.update(scores[row["estimator"]])
+    keys=["checked","menu_rows","rescored","top_checked","max_target_error","max_logq_error","sample_seconds","seconds"]
+    bank=dict(seed=s,arm=a,stage=stage,device=spec["device"],rep=rep,**stats(x),**{k:marker[k] for k in keys})
+    return x,bank,recon,pmf,tm
+
+
+def collect(job, pool):
     s,a,stage=job
     d=folder("eval",s,a,stage)
     model=folder("train",s,a,stage)
@@ -106,17 +134,16 @@ def collect(job):
         or spec["checkpoint"]!=sha(model/PLAN["paths"]["snapshot"].format(step=T)) or spec["prefixes"]!=[N]
         or spec["cap"]!=EVAL["cap"] or spec["batch"]!=EVAL["batch"] or spec["observation"]!=sha(OBS)
         or spec["rescore_batch_stride"]!=16 or spec["top_count"]!=math.ceil(N/100)
-        or spec["truth"]!=sha(ROOT/"data/S4/truth/test.jsonl") or spec["training_sources"]!=load(model/"sources.json")
-        or any(sha(ROOT/k)!=digest for k,digest in spec["engines"].items())
+        or spec["truth"]!=sha(TRUTH) or spec["training_sources"]!=load(model/"sources.json")
+        or spec["rollout_backend"]!=EVAL["rollout_backend"]
+        or spec["keys"]!=[[EVAL["master"],s,EVAL["key_step"],i] for i in range(REPS)]
         or len(list((d/"banks").glob("bank_*.json")))!=REPS or list((d/"failures").glob("*.json"))):
         raise ValueError("Frozen sampler settings changed or missing draws "+str(d))
+    sources=analysis_sources(spec)
     all_x,rows,bio,pmfs,times=[],[],[],[],[]
-    keys=["checked","menu_rows","rescored","top_checked","max_target_error","max_logq_error","sample_seconds","seconds"]
-    for rep in range(REPS):
-        marker,x,counts=check_manifest(d,s,a,stage,rep,spec)
+    for x,bank,recon,pmf,tm in pool.map(partial(collect_bank,job,spec,sources),range(REPS)):
         all_x.append(x)
-        rows.append(dict(seed=s,arm=a,stage=stage,device=spec["device"],rep=rep,**stats(x),**{k:marker[k] for k in keys}))
-        recon,pmf,tm=check_recon(d,s,a,stage,rep,marker,x,counts)
+        rows.append(bank)
         bio.extend(recon)
         pmfs.append(pmf)
         times.append(tm)
@@ -126,7 +153,8 @@ def collect(job):
     np.testing.assert_allclose(zs.mean(),1.,atol=1e-11,rtol=0)
     max_n=max(map(len,pmfs))
     padded=np.array([np.pad(p,(0,max_n-len(p))) for p in pmfs])
-    wbio=pd.DataFrame(bio).query("estimator=='SNIS'")
+    means=pd.DataFrame(bio).groupby("estimator").mean(numeric_only=True)
+    weighted=["tmrca_rmse","rf","count_crps","clade_brier",*UNCERTAINTY_FIELDS]
     fit=dict(seed=s,arm=a,stage=stage,device=spec["device"],**pooled,bank_mean=df.ess.mean(),bank_median=df.ess.median(),
              bank_p10=df.ess.quantile(.10),bank_min=df.ess.min(),ess_below_10=int((df.ess<10).sum()),
              max_bank_weight=df.largest.max(),k_over_07=(df.k>.7).sum(),z_cv=zs.std()/zs.mean(),
@@ -134,7 +162,8 @@ def collect(job):
              audited_paths_per_s=df.n.sum()/df.seconds.sum(),bank_ess_per_s=df.ess.sum()/df.sample_seconds.sum(),
              tmrca_sd=np.sqrt(np.var(times,axis=0,ddof=1).mean()),
              count_tv=pdist(padded,metric="cityblock").mean()/2,
-             **wbio[["tmrca_rmse","rf","count_crps","clade_brier"]].mean().to_dict())
+             **means.loc["SNIS",weighted].to_dict(),
+             **{"direct_"+k: means.loc["direct",k] for k in UNCERTAINTY_FIELDS})
     return fit,rows,bio
 
 
@@ -143,7 +172,7 @@ def arm_means(fits):
     for (a,stage),g in fits.groupby(["arm","stage"],sort=False):
         means=g[["bank_mean","bank_median","bank_p10","largest","top1","top3_sq","k","logw_var",
                  "z_cv","paths_per_s","audited_paths_per_s","bank_ess_per_s","tmrca_sd","count_tv",
-                 "tmrca_rmse","rf","count_crps","clade_brier"]].mean()
+                 "tmrca_rmse","rf","count_crps","clade_brier",*UNCERTAINTY_FIELDS,*DIRECT_FIELDS]].mean()
         rows.append(dict(arm=a,stage=stage,device=g.device.iloc[0],draws_per_fit=N*REPS,
                     gm_ess_frac=np.exp(np.log(g.ess_frac).mean()),avg_ess_frac=g.ess_frac.mean(),
                     worst_bank=g.bank_min.min(),max_bank_weight=g.max_bank_weight.max(),
@@ -153,8 +182,8 @@ def arm_means(fits):
 
 def run():
     jobs=[(s,a,t) for a in ARMS for t in STAGES for s in SEEDS]
-    with ProcessPoolExecutor(max_workers=min(len(jobs),6)) as pool:
-        raw=list(pool.map(collect,jobs))
+    with ProcessPoolExecutor(max_workers=min(REPS,6)) as pool:
+        raw=[collect(job,pool) for job in jobs]
     if len({load(folder("train",s,a,t)/"config.json")["device"] for s,a,t in jobs}) != 1:
         raise ValueError("Use one training device type across seeds")
     if len({fit["device"] for fit,_,_ in raw}) != 1:
@@ -162,9 +191,11 @@ def run():
     fits=save("per_fit",[r[0] for r in raw])
     save("banks",[row for _,b,_ in raw for row in b])
     bio=save("reconstruction",[row for _,_,c in raw for row in c])
-    save("biology_summary",bio.drop(columns=["seed","rep","n"]).groupby(["arm","stage","estimator"],sort=False).mean().reset_index())
+    summary=save("biology_summary",bio.drop(columns=["seed","rep","n"]).groupby(["arm","stage","estimator"],sort=False).mean().reset_index())
     group=save("summary",arm_means(fits))
-    print(group.round(5).to_string(index=False))
+    print(group.drop(columns=[*UNCERTAINTY_FIELDS,*DIRECT_FIELDS]).round(5).to_string(index=False))
+    print("\nPairwise TMRCA uncertainty averaged across banks (coverage as a fraction)")
+    print(summary[["arm","stage","estimator",*UNCERTAINTY_FIELDS]].round(5).to_string(index=False))
 
 
 if __name__=="__main__":
