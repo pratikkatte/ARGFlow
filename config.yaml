@@ -32,12 +32,14 @@ training:
   save_every: 25
   log_every: 25
 
-# CPU evaluation of each final checkpoint. Keep key_step fixed to compare runs.
+# Quick GPU evaluation. Two banks of 512 = 1,024 histories per trained model.
+# Set draws to 256 for 512 total. Keep key_step fixed to compare runs.
 evaluation:
+  device: cuda
   master: 561210
   key_step: 5000
-  banks: 20
-  draws: 8192
-  batch: 32
+  banks: 2
+  draws: 512                    # Histories per bank
+  batch: 128                    # Parallel histories per neural rollout
   cap: 10000
   paired_keys: true

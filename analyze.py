@@ -12,6 +12,7 @@ import pandas as pd
 from scipy.special import logsumexp
 from scipy.spatial.distance import pdist
 from study import PLAN,ROOT,SEEDS,ARMS,STAGES,N,REPS,T,load,sha,folder,save
+from configuration import check_training_sources
 from importance import normalize
 from pareto_tail import pareto_k
 
@@ -41,6 +42,7 @@ def check_manifest(d,s,a,stage,rep,spec):
     regular=batch*math.ceil((N//batch)/stride)
     n_top=math.ceil(N/100)
     if (m["key"]!=[EVAL["master"],s,EVAL["key_step"],rep] or m["key"]!=spec["keys"][rep] or m["seed"]!=s
+        or m["device"]!=spec["device"] or m["batch"]!=batch
         or m["rep"]!=rep or m["arm"]!=a or m["checkpoint"]!=spec["checkpoint"]
         or m["checked"]!=N or m["sha256"]!=sha(raw) or m["top_checked"]!=n_top or m["regular_checked"]!=regular
         or m["rescored"]!=regular+sum((i//batch)%stride!=0 for i in top) or m["menu_rows"]<=0
@@ -98,12 +100,13 @@ def collect(job):
     model=folder("train",s,a,stage)
     spec=load(d/"protocol.json")
     if spec["step"]!=T or spec["stage"]!=stage: raise ValueError("Wrong frozen stage")
+    check_training_sources(spec["training_sources"])
     if (spec["seed"]!=s or spec["arm"]!=a or spec["model"]!=load(model/"config.json")
+        or spec["device"] not in ("cpu","cuda") or "config.yaml" not in spec["engines"]
         or spec["checkpoint"]!=sha(model/f"step{T:06d}.pt") or spec["prefixes"]!=[N]
         or spec["cap"]!=EVAL["cap"] or spec["batch"]!=EVAL["batch"] or spec["observation"]!=sha(OBS)
         or spec["rescore_batch_stride"]!=16 or spec["top_count"]!=math.ceil(N/100)
         or spec["truth"]!=sha(ROOT/"data/S4/truth/test.jsonl") or spec["training_sources"]!=load(model/"sources.json")
-        or any(sha(ROOT/k)!=digest for k,digest in spec["training_sources"].items())
         or any(sha(ROOT/k)!=digest for k,digest in spec["engines"].items())
         or len(list((d/"banks").glob("bank_*.json")))!=REPS or list((d/"failures").glob("*.json"))):
         raise ValueError("Frozen sampler settings changed or missing draws "+str(d))
@@ -112,7 +115,7 @@ def collect(job):
     for rep in range(REPS):
         marker,x,counts=check_manifest(d,s,a,stage,rep,spec)
         all_x.append(x)
-        rows.append(dict(seed=s,arm=a,stage=stage,rep=rep,**stats(x),**{k:marker[k] for k in keys}))
+        rows.append(dict(seed=s,arm=a,stage=stage,device=spec["device"],rep=rep,**stats(x),**{k:marker[k] for k in keys}))
         recon,pmf,tm=check_recon(d,s,a,stage,rep,marker,x,counts)
         bio.extend(recon)
         pmfs.append(pmf)
@@ -124,7 +127,7 @@ def collect(job):
     max_n=max(map(len,pmfs))
     padded=np.array([np.pad(p,(0,max_n-len(p))) for p in pmfs])
     wbio=pd.DataFrame(bio).query("estimator=='SNIS'")
-    fit=dict(seed=s,arm=a,stage=stage,**pooled,bank_mean=df.ess.mean(),bank_median=df.ess.median(),
+    fit=dict(seed=s,arm=a,stage=stage,device=spec["device"],**pooled,bank_mean=df.ess.mean(),bank_median=df.ess.median(),
              bank_p10=df.ess.quantile(.10),bank_min=df.ess.min(),ess_below_10=int((df.ess<10).sum()),
              max_bank_weight=df.largest.max(),k_over_07=(df.k>.7).sum(),z_cv=zs.std()/zs.mean(),
              log_z_sd=df.log_z.std(),paths_per_s=df.n.sum()/df.sample_seconds.sum(),
@@ -142,7 +145,8 @@ def arm_means(fits):
         means=g[["bank_mean","bank_median","bank_p10","largest","top1","top3_sq","k","logw_var",
                  "z_cv","paths_per_s","audited_paths_per_s","bank_ess_per_s","tmrca_sd","count_tv",
                  "tmrca_rmse","rf","count_crps","clade_brier"]].mean()
-        rows.append(dict(arm=a,stage=stage,gm_ess_frac=np.exp(np.log(g.ess_frac).mean()),avg_ess_frac=g.ess_frac.mean(),
+        rows.append(dict(arm=a,stage=stage,device=g.device.iloc[0],draws_per_fit=N*REPS,
+                    gm_ess_frac=np.exp(np.log(g.ess_frac).mean()),avg_ess_frac=g.ess_frac.mean(),
                     worst_bank=g.bank_min.min(),max_bank_weight=g.max_bank_weight.max(),
                     ess_below_10=g.ess_below_10.sum(),k_over_07=g.k_over_07.sum(),**means.to_dict()))
     return pd.DataFrame(rows)
@@ -154,6 +158,8 @@ def run():
         raw=list(pool.map(collect,jobs))
     if len({load(folder("train",s,a,t)/"config.json")["device"] for s,a,t in jobs}) != 1:
         raise ValueError("Use one training device type across seeds")
+    if len({fit["device"] for fit,_,_ in raw}) != 1:
+        raise ValueError("Use one inference device type across seeds")
     fits=save("per_fit",[r[0] for r in raw])
     save("banks",[row for _,b,_ in raw for row in b])
     bio=save("reconstruction",[row for _,_,c in raw for row in c])

@@ -1,4 +1,4 @@
-"""Evaluate final checkpoints for every configured training seed on CPU."""
+"""Sample each final policy on the requested device and score trees on CPU."""
 import argparse
 import fcntl
 import subprocess
@@ -30,14 +30,18 @@ def launch(script, *args):
                                 stdout=stream, stderr=subprocess.STDOUT, cwd=ROOT)
 
 
-def run(workers, wait):
+def run(workers, wait, device):
     ready(wait)
-    print(time.ctime(), 'Starting', PLAN['evaluation']['banks'], 'banks per model', flush=True)
+    spec = PLAN['evaluation']
+    print(time.ctime(), 'Inference on', device, 'with', spec['banks'] * spec['draws'],
+          'histories per model', flush=True)
     scorer = launch('bio_scale', '--workers', '2', '--wait')
     try:
-        with launch('sample', '--workers', str(workers)) as sampler:
+        with launch('sample', '--workers', str(workers), '--device', device) as sampler:
             if sampler.wait():
-                raise RuntimeError("Sampling failed. See results/final_sample.log")
+                log = (OUT / 'final_sample.log').read_text().splitlines()
+                reason = log[-1] if log else 'See results/final_sample.log'
+                raise RuntimeError(f"Sampling failed. {reason}")
         if scorer.wait():
             raise RuntimeError("Scoring failed. See results/final_bio_scale.log")
     finally:
@@ -49,7 +53,8 @@ def run(workers, wait):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--workers', type=int, default=12)
+    parser.add_argument('--device', choices=('cuda','cpu'), default=PLAN['evaluation']['device'])
+    parser.add_argument('--workers', type=int, default=2, help='CPU sampling workers. CUDA uses one process.')
     parser.add_argument('--wait', action='store_true', help='Wait for all final checkpoints')
     args = parser.parse_args()
     if args.workers < 1:
@@ -57,4 +62,4 @@ if __name__ == '__main__':
     OUT.mkdir(exist_ok=True)
     with (OUT / 'evaluate.lock').open('a') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(args.workers, args.wait)
+        run(args.workers, args.wait, args.device)

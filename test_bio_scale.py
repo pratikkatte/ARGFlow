@@ -144,7 +144,7 @@ def test_wait_requires_completion_marker_and_stops_on_failure(scratch):
     partial = scratch / 'eval/17/B/banks/bank_00.jsonl.gz'
     partial.parent.mkdir(parents=True)
     partial.touch()
-    with pytest.raises(FileNotFoundError, match='Waiting for 100 complete banks'):
+    with pytest.raises(FileNotFoundError, match='Waiting for 10 complete banks'):
         bio_scale.score_all(scratch, wait=False, workers=2)
     failure = scratch / 'eval/17/B/failures/0.json'
     failure.parent.mkdir()

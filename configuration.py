@@ -1,4 +1,5 @@
 """Load the shared ICML training and evaluation settings from config.yaml."""
+import hashlib
 import math
 from pathlib import Path
 
@@ -37,11 +38,12 @@ def load_config(path=CONFIG):
     _keys(tr, "device threads steps width depth pair_features flow_prior mutation_base amp "
           "arm lam tb_weight lr flow_lr clip batch explore replay_mode capacity replay "
           "replay_top_fraction chunk cap save_every log_every", "training")
-    _keys(ev, "master key_step banks draws batch cap paired_keys", "evaluation")
+    _keys(ev, "device master key_step banks draws batch cap paired_keys", "evaluation")
     _positive_counts(tr, "threads steps width depth batch capacity chunk cap save_every log_every")
     _positive_counts(ev, "master key_step banks draws batch cap")
-    if tr["device"] not in ("cpu", "cuda"):
-        raise ValueError("Training device must be cpu or cuda")
+    for name in ("training", "evaluation"):
+        if cfg[name]["device"] not in ("cpu", "cuda"):
+            raise ValueError(f"{name} device must be cpu or cuda")
     if any(type(tr[k]) is not bool for k in ("amp", "pair_features", "flow_prior")):
         raise ValueError("Use true or false for amp, pair_features and flow_prior")
     for k in ("lr", "flow_lr", "clip", "lam", "tb_weight", "replay_top_fraction"):
@@ -72,3 +74,20 @@ def training_settings(seed, device=None, out=None):
     return dict(settings, seed=seed, data=PLAN["observation"], variant=VARIANT,
                 out=str(out or Path("results/train") / str(seed) / VARIANT),
                 decay_steps=settings["steps"], hybrid_flow="shared")
+
+
+def check_training_sources(stamp):
+    """Check completed fits, including the original ICML loader from c9306cc.
+
+    The YAML also holds inference settings. The sampler checks every resolved
+    training option against both the checkpoint and config.json and records
+    the current YAML hash separately for evaluation.
+    """
+    previous_loader = "e09b4ff2fe8c10234bf7204820092ff508b54a0aa95c15c265006be790716b9a"
+    if not stamp or "config.yaml" not in stamp:
+        raise ValueError("Missing training source hashes")
+    for name, digest in stamp.items():
+        if name == "config.yaml" or (name == "configuration.py" and digest == previous_loader):
+            continue
+        if hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Training source changed at {name}")
