@@ -59,7 +59,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.workers < 1:
         parser.error('--workers must be positive')
-    OUT.mkdir(exist_ok=True)
+    OUT.mkdir(parents=True, exist_ok=True)
     with (OUT / 'evaluate.lock').open('a') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         run(args.workers, args.wait, args.device)

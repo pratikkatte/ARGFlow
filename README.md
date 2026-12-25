@@ -58,7 +58,16 @@ The default array maps tasks 0–4 to the five YAML seeds in order. To limit con
 
 Each fit saves the model, Adam state, scheduler, replay buffer and random states to `results/train/<seed>/B/latest.pt` every 25 updates. Repeat the same command or resubmit the corresponding array task to resume. The final policy is `step005000.pt` under the default configuration. B identifies the original experiment in output paths.
 
-Resume interrupted training with the same code and YAML. For a new training configuration, start in a separate checkout or move the entire results directory aside. Use a fresh smoke directory as well. Source hashes and resolved settings prevent accidental use of stale checkpoints. The branch contains code and simulated inputs. Training starts from seeded initialization unless a matching local checkpoint exists.
+Changes to the evaluation section of `config.yaml` are compatible with training recovery, including checkpoints from `c9306cc` and `7990f80`. The trainer checks the original training code, data and resolved training settings before resuming. For example, rerun `python3 fit.py --seed 17` to resume the default run. Look for the saved update number in the log.
+
+If training settings changed, the error lists the differences. Restore the original values to resume. To train with the new settings and keep the old checkpoint, choose a new run name.
+
+```bash
+export ARGFLOW_RUN=batch128
+python3 fit.py --seed 17
+```
+
+Keep the same environment variable for all seeds, resubmissions, evaluation and analysis. The example writes under `results/runs/batch128/`. Reusing that name resumes its own checkpoint. Run `unset ARGFLOW_RUN` to return to the default `results/` directory. A separate `--test-dir` still takes precedence for training smoke tests.
 
 The original experiment ran on CPU. CUDA uses a different random stream for action selection. Timing and metrics can differ across devices. Neural evaluation and gradients run on the training device while environment transitions and feature construction use CPU work. The default disables mixed precision. Check that the smoke run succeeds before increasing the batch size or changing the precision.
 

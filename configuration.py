@@ -1,12 +1,20 @@
 """Load the shared ICML training and evaluation settings from config.yaml."""
 import hashlib
 import math
+import os
 from pathlib import Path
+import re
 
 import yaml
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "results"
+RUN = os.environ.get("ARGFLOW_RUN")
+if RUN:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", RUN):
+        raise ValueError("ARGFLOW_RUN must be a single run name, e.g. batch128")
+    OUT = OUT / "runs" / RUN
+TRAIN_DIR = OUT.relative_to(ROOT) / "train"
 CONFIG = ROOT / "config.yaml"
 VARIANT = "B"  # E5.4 identifier retained in checkpoints and output paths.
 
@@ -72,22 +80,32 @@ def training_settings(seed, device=None, out=None):
     if device is not None:
         settings["device"] = device
     return dict(settings, seed=seed, data=PLAN["observation"], variant=VARIANT,
-                out=str(out or Path("results/train") / str(seed) / VARIANT),
+                out=str(out or TRAIN_DIR / str(seed) / VARIANT),
                 decay_steps=settings["steps"], hybrid_flow="shared")
 
 
-def check_training_sources(stamp):
-    """Check completed fits, including the original ICML loader from c9306cc.
+# These two ICML releases used identical training code. Only the launcher
+# and config loader may differ when the resolved training settings match.
+COMPATIBLE_SOURCES = {
+    "fit.py": {"45f4e1bc149536bc19cbe1949662b335ece035935b706fc90c086d435dd27234"},
+    "configuration.py": {
+        "e09b4ff2fe8c10234bf7204820092ff508b54a0aa95c15c265006be790716b9a",  # c9306cc
+        "26274140461a0b28500138a17ee9a1a455fe57df7915d88e74cca51f6782f158",  # 7990f80
+    },
+}
 
-    The YAML also holds inference settings. The sampler checks every resolved
-    training option against both the checkpoint and config.json and records
-    the current YAML hash separately for evaluation.
+
+def check_training_sources(stamp):
+    """Check training code and data for both resumed and completed fits.
+
+    The YAML includes inference settings. The launcher and sampler validate
+    the resolved training settings against the checkpoint and config.json.
+    The sampler records the current YAML hash separately for evaluation.
     """
-    previous_loader = "e09b4ff2fe8c10234bf7204820092ff508b54a0aa95c15c265006be790716b9a"
     if not stamp or "config.yaml" not in stamp:
         raise ValueError("Missing training source hashes")
     for name, digest in stamp.items():
-        if name == "config.yaml" or (name == "configuration.py" and digest == previous_loader):
+        if name == "config.yaml" or digest in COMPATIBLE_SOURCES.get(name, ()):
             continue
         if hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"Training source changed at {name}")
