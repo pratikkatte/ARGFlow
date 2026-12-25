@@ -1,4 +1,4 @@
-"""Check sparse E5.5 scores and cross-seed pairing against the full E5 evaluator."""
+"""Check sparse S4 scores and cross-seed pairing against the full E5 evaluator."""
 
 import csv
 import gzip
@@ -91,10 +91,10 @@ def test_bank_alignment_recovery_and_checksum(scratch):
     truth = biology.project(obs, actual['events'])
     out = scratch / 'bio'
     out.mkdir()
-    bank, key, checkpoint = make_bank(scratch, 27, 'U', 1)
-    args = (out, bank, obs, truth, 27, 'U', 1, {'test':'key'}, key, checkpoint, 2)
+    bank, key, checkpoint = make_bank(scratch, 27, 'B', 1)
+    args = (out, bank, obs, truth, 27, 'B', 1, {'test':'key'}, key, checkpoint, 2)
     rows = score_bank(*args)
-    assert [(r['seed'], r['arm'], r['method']) for r in rows] == [(27,'U','B'), (27,'U','C')]
+    assert [(r['seed'], r['arm'], r['method']) for r in rows] == [(27,'B','B'), (27,'B','C')]
     assert rows[0]['branch_relative_error'] == pytest.approx(0.5)
     assert rows[1]['branch_relative_error'] == pytest.approx(0.8)
     assert score_bank(*args)==rows
@@ -119,7 +119,7 @@ def test_paired_banks_two_workers_and_protocol_integrity(scratch, monkeypatch):
             bank, key, checkpoint = make_bank(root, seed, arm, 0)
             spec = dict(truth=digest(TRUTH), observation=digest(OBS), prefixes=[2],
                         keys=[key], checkpoint=checkpoint, arm=arm, seed=seed,
-                        model={'seed':seed})
+                        model={'seed':seed}, stage='final', step=bio_scale.PLAN['updates'])
             (root / 'protocol.json').write_text(json.dumps(spec))
     bio_scale.score_all(scratch, wait=False, workers=2)
     with (scratch / 'final_biology.csv').open() as f:
@@ -133,19 +133,20 @@ def test_paired_banks_two_workers_and_protocol_integrity(scratch, monkeypatch):
                 assert list(csv.DictReader(f)) == [
                     r for r in rows if int(r['seed']) == seed and r['arm'] == arm]
     for change in (dict(model={'seed':7}), dict(seed=7), dict(arm='A'),
-                   dict(keys=[[561210, 27, 5000, 1]]), dict(truth='other')):
+                   dict(keys=[[561210, 27, 5000, 1]]), dict(truth='other'),
+                   dict(stage='unexpected'), dict(step=-1)):
         (root / 'protocol.json').write_text(json.dumps(dict(spec, **change)))
         with pytest.raises(ValueError, match='Sampler protocol differs'):
             bio_scale.protocol(root, 27, 'B')
 
 
 def test_wait_requires_completion_marker_and_stops_on_failure(scratch):
-    partial = scratch / 'eval/17/A/banks/bank_00.jsonl.gz'
+    partial = scratch / 'eval/17/B/banks/bank_00.jsonl.gz'
     partial.parent.mkdir(parents=True)
     partial.touch()
-    with pytest.raises(FileNotFoundError, match='Waiting for 200 complete banks'):
+    with pytest.raises(FileNotFoundError, match='Waiting for 100 complete banks'):
         bio_scale.score_all(scratch, wait=False, workers=2)
-    failure = scratch / 'eval/17/A/failures/0.json'
+    failure = scratch / 'eval/17/B/failures/0.json'
     failure.parent.mkdir()
     failure.write_text('{}')
     with pytest.raises(RuntimeError, match='Sampling reported a failure'):

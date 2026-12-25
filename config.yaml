@@ -1,0 +1,43 @@
+# ARGFlow ICML baseline (E5.4 B). One fit per seed on the S4 observation.
+seeds: [17, 27, 37, 47, 57]
+observation: data/S4/test.jsonl
+
+training:
+  device: cuda                  # Use --device cpu for a local check.
+  threads: 1
+  steps: 5000                   # Cosine decay over the full run to 10% of each LR
+  width: 32
+  depth: 2
+  pair_features: true
+  flow_prior: true
+  mutation_base: unit
+  amp: false
+
+  # G2 uses SubTB with one shared encoder and no added TB term.
+  arm: G2
+  lam: 0.99                     # SubTB lambda
+  tb_weight: 0.0
+  lr: 0.001                     # Adam, encoder and policy
+  flow_lr: 0.002
+  clip: 10.0
+
+  batch: 8
+  explore: 0
+  replay_mode: high_weight      # Rank by log R minus log q at collection time.
+  capacity: 256                 # FIFO. First 32 updates use only fresh paths.
+  replay: 2                     # Six fresh + two replay paths once full.
+  replay_top_fraction: 0.10     # Sample without replacement from the top 26.
+  chunk: 64                     # States per neural rescoring call
+  cap: 10000                    # Maximum decisions per trajectory
+  save_every: 25
+  log_every: 25
+
+# CPU evaluation of each final checkpoint. Keep key_step fixed to compare runs.
+evaluation:
+  master: 561210
+  key_step: 5000
+  banks: 20
+  draws: 8192
+  batch: 32
+  cap: 10000
+  paired_keys: true

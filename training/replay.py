@@ -5,7 +5,8 @@ from likelihood.history import Episode
 
 
 class Replay:
-    def __init__(self, capacity, mode):
+    def __init__(self, capacity, mode, top_fraction=0.10):
+        self.top_fraction=top_fraction
         self.items=[]
         self.seen=0
         self.elite={}
@@ -35,7 +36,7 @@ class Replay:
             if len(self.items)<self.capacity: return []
             if self.mode=='uniform_fifo':
                 return [self.items[int(i)] for i in rng.choice(len(self.items),size=count,replace=False)]
-            count_high=math.ceil(.1*self.capacity)
+            count_high=math.ceil(self.top_fraction*self.capacity)
             top=sorted(self.items,key=lambda p:p.log_reward-p.log_behavior,reverse=True)[:count_high]
             return [top[int(i)] for i in rng.choice(len(top),size=count,replace=False)]
         groups=defaultdict(list)

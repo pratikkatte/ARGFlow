@@ -7,6 +7,7 @@ for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','VECLIB_MAXIMUM_THREADS','
     os.environ[name]='1'
 os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
 from pathlib import Path
+from configuration import ROOT, PLAN, VARIANT, training_settings
 
 
 def restrict_data(root):
@@ -32,9 +33,8 @@ def fit(root,arm,seed,stop,device):
     from training.engine import train,configure
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
-    settings=json.loads(Path('e5_config.json').read_text())['training']
-    if device is not None:
-        settings['device']=device
+    settings=training_settings(seed,device=device,out=root)
+    configure(settings)
     cuda = settings['device']=='cuda'
     if cuda and not torch.cuda.is_available():
         raise RuntimeError('CUDA requested but unavailable. Check the GPU allocation and PyTorch build.')
@@ -42,12 +42,11 @@ def fit(root,arm,seed,stop,device):
     # Prefer deterministic kernels and surface any CUDA exceptions as warnings.
     torch.use_deterministic_algorithms(True, warn_only=cuda)
     print('Training on',torch.cuda.get_device_name(0) if cuda else 'CPU', 'with PyTorch', torch.__version__, flush=True)
-    settings.update(out=str(root),seed=seed,variant=arm,**json.loads(Path('protocol.json').read_text())['arms'][arm])
     sources={name:hashlib.sha256(Path(name).read_bytes()).hexdigest()
              for name in ['fit.py','training/engine.py','training/paths.py','training/replay.py',
                           'training/__init__.py','policy/__init__.py','policy/features.py','environment/__init__.py',
-                          'likelihood/history.py','gfn/interventions.py','gfn/objectives.py','e5_config.json',
-                          'protocol.json',settings['data']]}
+                          'likelihood/history.py','gfn/interventions.py','gfn/objectives.py','configuration.py',
+                          'config.yaml',settings['data']]}
     stamp=root/'sources.json'
     launch=root.parent/(arm+'.inputs.json')
     if launch.exists() and json.loads(launch.read_text())!=sources:
@@ -79,22 +78,38 @@ def fit(root,arm,seed,stop,device):
           f"{history[-1]['updates_per_s']:.3f} updates/s, peak RSS {history[-1]['peak_mib']:.1f} MiB")
 
 
-if __name__=='__main__':
+def main():
     import argparse
-    parser=argparse.ArgumentParser()
-    parser.add_argument('arm',choices=list('AB'))
-    parser.add_argument('seed',type=int)
-    parser.add_argument('--device',choices=('cpu','cuda'),help='Override the training device in e5_config.json')
-    parser.add_argument('--stop',type=int,default=10000)
-    parser.add_argument('--test-dir',type=Path)
-    args=parser.parse_args()
-    os.chdir(Path(__file__).resolve().parent)
     import json
-    if args.seed not in json.loads(Path('protocol.json').read_text())['seeds']:
-        raise ValueError('Unregistered seed')
-    root=(args.test_dir or Path('results/train'))/str(args.seed)/args.arm
-    root.parent.mkdir(parents=True,exist_ok=True)
-    with (root.parent/(args.arm+'.lock')).open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+
+    parser = argparse.ArgumentParser(description="Train the shared SubTB policy from config.yaml")
+    seeds = PLAN["seeds"]
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--seed", type=int, choices=seeds, help="Default to the first configured seed")
+    choice.add_argument("--seed-index", type=int, choices=range(len(seeds)), help="Zero-based Slurm task index")
+    parser.add_argument("--device", choices=("cpu", "cuda"), help="Override config.yaml for this fit")
+    parser.add_argument("--stop", type=int, default=PLAN["updates"], help="Pause at this step, keeping the full LR schedule")
+    parser.add_argument("--test-dir", type=Path, help="Separate training directory for short test runs")
+    parser.add_argument("--dry-run", action="store_true", help="Print resolved settings without training")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    seed = args.seed if args.seed is not None else seeds[args.seed_index or 0]
+    if not 1 <= args.stop <= PLAN["updates"]:
+        parser.error("--stop must be between 1 and the configured number of updates")
+    root = (args.test_dir or Path("results/train")) / str(seed) / VARIANT
+    if args.dry_run:
+        from training import network
+        from training.engine import configure
+        cfg = configure(training_settings(seed, device=args.device, out=root))
+        cfg["parameters"] = sum(p.numel() for p in network(cfg).parameters())
+        print(json.dumps(cfg, indent=2))
+        return
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with (root.parent / (VARIANT + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         restrict_data(root)
-        fit(root,args.arm,args.seed,args.stop,args.device)
+        fit(root, VARIANT, seed, args.stop, args.device)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,13 +1,10 @@
-"""Common file locations for the E5.5 experiment."""
-from pathlib import Path
+"""File locations and checked table output for the ICML experiment."""
 import hashlib
 import json
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent
-OUT = ROOT/"results"
-PLAN = json.loads((ROOT/"protocol.json").read_text())
+from configuration import ROOT, OUT, PLAN
 SEEDS, STAGES = PLAN["seeds"], list(PLAN["stages"])
 ARMS = list(PLAN["arms"])
 N = PLAN["evaluation"]["draws"]
@@ -24,8 +21,8 @@ def sha(path):
 
 
 def folder(kind,seed,a,stage):
-    if kind=="eval" and stage=="mid":
-        kind="mid"
+    if stage != "final":
+        raise ValueError("Only the final checkpoint is evaluated")
     return OUT/kind/str(seed)/a
 
 

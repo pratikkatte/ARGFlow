@@ -1,65 +1,86 @@
-# ARGFlow E5.5 on a GPU cluster
+# ARGFlow · ICML GPU baseline
 
-This standalone branch runs the two 10,000-update marginalized ARGFlow fits on the simulated S4 panel. Each arm has five seeds. The shared transformer has 42,383 parameters. Arm A uses SubTB λ = 0.90 and arm B uses λ = 0.99. Both draw two of eight paths from high-weight replay after the first 32 updates. Time is integrated during training and sampled conditionally during inference.
+This branch packages the 5,000-update marginalized ARGFlow model from E5.4 B. Edit [config.yaml](config.yaml) to tune it. The training launcher, checkpoint validator and CPU evaluation all read that file.
 
-This checkout compares steps 5,000 and 10,000 **within the same cosine schedule**. The separate 5,000-update schedule and archived results are outside this branch. The observation and simulated truth are included. Only evaluation uses truth. See [protocol.json](protocol.json) for the settings.
+The model trains on one simulated S4 observation with six haplotypes, 11 SNPs and 3,000 bases. It integrates waiting times during training and samples them conditionally during inference. Only the evaluation uses the simulated genealogy.
 
-## Setup
+## Start on a GPU
 
-Use a writable checkout on storage shared by the compute nodes. Activate a Linux Python environment with CUDA-enabled PyTorch compatible with your cluster. Run the commands below from the checkout root. Add your site's account, partition and GPU type to the submission commands as needed.
+Use Python 3.10 or later on Linux with a CUDA-enabled PyTorch build for your cluster. Run these commands in the checkout root inside your activated environment.
 
-```sh
+```bash
 python3 -m pip install -r requirements.txt
-```
-
-On an allocated GPU node, check the environment and run the tests. The CUDA test trains one update and resumes for a second update when a GPU is visible. On CPU it checks for an explicit error if CUDA is requested. Two optional tests use ArviZ and a sibling E5.3 archive.
-
-```sh
 python3 -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0))'
-python3 -B -m pytest -q -rs
+python3 -B fit.py --dry-run
+python3 -B -u fit.py --seed 17 --stop 50 --test-dir smoke
+python3 -B -u fit.py --seed 17
 ```
 
-## Try one GPU first
+The last command runs the full schedule on one GPU. Omitting the seed selects the first seed in the YAML file. The 50-update test exercises replay and writes to a separate directory. For a local CPU test use `python3 -B fit.py --device cpu --stop 50 --test-dir smoke-cpu`.
 
-Submit one 50-update test from the login node. It covers the start of replay. Check the Slurm log for the device name, timing, warnings and completion.
+## Reference settings
 
-```sh
-sbatch --array=0 train.sbatch --stop 50 --test-dir smoke
+| Setting | Value |
+|---|---|
+| Objective | Subtrajectory balance with λ = 0.99, no additional TB term |
+| Encoder | Shared width-32 transformer, two layers, 42,383 total parameters |
+| Optimizer | Adam, policy and encoder LR 0.001, flow LR 0.002, gradient norm clip 10 |
+| Schedule | Cosine decay to 10% of each starting LR over all 5,000 updates |
+| Batch | Eight fresh histories for 32 updates, then six fresh and two replayed |
+| Replay | FIFO capacity 256, sample two distinct entries from the top 26 by collection-time log importance weight |
+| Seeds | 17, 27, 37, 47, 57 |
+| Evaluation | 20 banks of 8,192 timed histories per seed, raw weights, no trimming |
+
+The YAML field `training.lam` controls SubTB λ. The trainer derives the decay horizon from `training.steps`. A temporary `--stop` preserves that horizon. The trajectory cap of 10,000 limits the number of actions in one history. The evaluation key includes a fixed stream identifier of 5,000 for matching across runs.
+
+Replay starts when the FIFO fills. Eligible paths are ranked by log reward minus the log proposal probability recorded when sampled. Training rescores their actions under the current policy. The optimizer gives all eight paths equal weight.
+
+## Train the five seeds
+
+For a single GPU, run the fits in sequence.
+
+```bash
+for seed in 17 27 37 47 57; do
+  python3 -B -u fit.py --seed "$seed" || exit 1
+done
 ```
 
-For an interactive GPU allocation, the equivalent command is
+On Slurm, submit from a writable shared checkout with the Python environment already activated. Add the partition, GPU type and account required by your cluster. Each task requests one GPU. The CPU evaluation job waits for every training task to succeed.
 
-```sh
-python3 -B -u fit.py A 17 --device cuda --stop 50 --test-dir smoke
-```
-
-Run without the stop and test-directory options for a full fit. Direct calls to fit.py default to CPU. Training uses CUDA for the neural network and loss, with Python and CPU work for environment transitions and feature construction. CUDA uses a different random stream for actions. PyTorch prefers deterministic kernels and warns when a deterministic CUDA implementation is unavailable. Do not assume bitwise agreement with CPU, or a speedup at this small batch size.
-
-## Run both arms and evaluate
-
-Submit one job array with one GPU per task. The second command schedules the CPU evaluation only after all ten fits succeed. The same activated Python environment must be available inside both jobs.
-
-```sh
+```bash
 job=$(sbatch --parsable train.sbatch) &&
 sbatch --dependency="afterok:${job%%;*}" evaluate.sbatch
 ```
 
-Use `sbatch --array=0-9%2 train.sbatch` in the first command to cap concurrency at two GPUs. The tasks alternate A and B for seeds 17, 27, 37, 47 and 57. The resource requests are starting points. Adjust time limits using the pilot on your hardware.
+The default array maps tasks 0–4 to the five YAML seeds in order. To limit concurrency to two GPUs, use `sbatch --array=0-4%2 train.sbatch`. If you change the seed list, set the last array index to its length minus one. For a short cluster test use `sbatch --array=0 train.sbatch --stop 50 --test-dir smoke`.
 
-The trainer saves the optimizer, replay buffer and random state every 25 steps. Resubmit the same array indices in the same checkout to resume from the latest checkpoint. Keep a separate checkout for changes to code, inputs or training device. Requeue a dependent evaluation against the replacement job if a training job fails.
+## Resume and tune
 
-## Outputs
+Each fit saves the model, Adam state, scheduler, replay buffer and random states to `results/train/<seed>/B/latest.pt` every 25 updates. Repeat the same command or resubmit the corresponding array task to resume. The final policy is `step005000.pt` under the default configuration. B identifies the original experiment in output paths.
 
-- `results/train/<seed>/<arm>/` holds training logs, configuration, checkpoints and source hashes.
-- `results/mid/` and `results/eval/` contain CPU inference at 5,000 and 10,000 updates. Each checkpoint uses 20 banks of 8,192 independent proposal draws. Bank keys match between arms and stages.
-- `results/summary.csv`, `results/per_fit.csv` and `results/banks.csv` report pooled ESS fractions, weight concentration, evidence variation and reconstruction diagnostics. Each fit pools all 163,840 raw weights before computing ESS. Compare the paired seeds in per_fit.csv.
-- `results/reconstruction.csv` and `results/biology_summary.csv` compare direct and self-normalized importance sampling.
+Before changing the YAML, model code or device, start in a separate checkout or move the entire results directory aside. Use a fresh smoke directory as well. Source hashes and resolved settings prevent accidental use of stale checkpoints. The branch contains code and simulated inputs. Training starts from seeded initialization unless a matching local checkpoint exists.
 
-To run the evaluation without Slurm after all fits finish, use the following commands on a CPU node. The sampler uses 12 processes plus up to four biological scoring workers. The analysis uses six workers.
+The original experiment ran on CPU. CUDA uses a different random stream for action selection. Timing and metrics can differ across devices. Neural evaluation and gradients run on the training device while environment transitions and feature construction use CPU work. The default disables mixed precision. Check that the smoke run succeeds before increasing the batch size or changing the precision.
 
-```sh
-python3 -B evaluate_all.py --workers 12
-python3 -B analyze.py
+## Evaluate on CPU
+
+After all configured seeds finish, run the following commands if you did not submit the evaluation job.
+
+```bash
+python3 -B -u evaluate_all.py --workers 12
+python3 -B -u analyze.py
 ```
 
-The sampler checks the inference code and simulated inputs against the hashes in `reference/e51.json`. The historical sampling script itself is excluded from that comparison. This branch records its own sampler hash with each evaluation. Training logs, banks and checkpoints are excluded from Git.
+For a single-seed study, set `seeds: [17]` before training. The sampler uses the requested CPU workers and two additional reconstruction workers. Each seed contributes 163,840 histories under the default settings. The sampler checks support, likelihood and selected proposal densities. It checks S4 inputs and independent scoring code against the hashes in `reference/e51.json`. Policy code must match its own training run.
+
+- `results/summary.csv` and `results/per_fit.csv` give pooled ESS fractions, weight concentration, evidence variability and individual bank summaries. Pooling uses all raw weights per seed. The headline ESS fraction is the geometric mean across seeds.
+- `results/banks.csv` gives each bank's ESS, largest weights and timing.
+- `results/biology_summary.csv` and `results/reconstruction.csv` compare direct sampling with self-normalized importance sampling, including pairwise TMRCA RMSE, rooted RF, clade Brier and recombination errors.
+
+## Tests
+
+```bash
+python3 -B -m pytest -q -rs
+```
+
+Run the baseline tests before tuning. They check the published defaults, Slurm seed assignment, CPU recovery through the first replay step and CUDA launch and resume when a GPU is visible. Without CUDA, the GPU test checks that training fails explicitly. Optional parity tests use ArviZ and the local E5.4 archive when available.

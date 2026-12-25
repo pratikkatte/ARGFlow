@@ -1,4 +1,4 @@
-"""Raw-weight endpoint analysis for E5.5. Use all draws from all paired banks."""
+"""Raw-weight analysis using all draws from the final checkpoint of each fit."""
 import os
 for key in ("OMP_NUM_THREADS","VECLIB_MAXIMUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS"):
     os.environ[key]="1"
@@ -11,9 +11,15 @@ import numpy as np
 import pandas as pd
 from scipy.special import logsumexp
 from scipy.spatial.distance import pdist
-from study import PLAN,ROOT,SEEDS,ARMS,STAGES,N,REPS,load,sha,folder,save
+from study import PLAN,ROOT,SEEDS,ARMS,STAGES,N,REPS,T,load,sha,folder,save
 from importance import normalize
 from pareto_tail import pareto_k
+
+EVAL = PLAN["evaluation"]
+OBS = ROOT / PLAN["observation"]
+PANEL = load(OBS)
+SITES = len(PANEL["positions"])
+PAIRS = np.triu_indices(len(PANEL["genotypes"]), k=1)
 
 
 def stats(x):
@@ -30,22 +36,26 @@ def check_manifest(d,s,a,stage,rep,spec):
     m=load(d/"banks"/f"bank_{rep:02d}.json")
     raw=d/"banks"/f"bank_{rep:02d}.jsonl.gz"
     top=m["top_draws"]
-    if (m["key"]!=[561210,s,5000,rep] or m["key"]!=spec["keys"][rep] or m["seed"]!=s
+    batch=EVAL["batch"]
+    stride=spec["rescore_batch_stride"]
+    regular=batch*math.ceil((N//batch)/stride)
+    n_top=math.ceil(N/100)
+    if (m["key"]!=[EVAL["master"],s,EVAL["key_step"],rep] or m["key"]!=spec["keys"][rep] or m["seed"]!=s
         or m["rep"]!=rep or m["arm"]!=a or m["checkpoint"]!=spec["checkpoint"]
-        or m["checked"]!=N or m["sha256"]!=sha(raw) or m["top_checked"]!=82 or m["regular_checked"]!=512
-        or m["rescored"]!=512+sum((i//32)%16!=0 for i in top) or m["menu_rows"]<=0
-        or m["max_target_error"]>1e-7 or len(top)!=82):
+        or m["checked"]!=N or m["sha256"]!=sha(raw) or m["top_checked"]!=n_top or m["regular_checked"]!=regular
+        or m["rescored"]!=regular+sum((i//batch)%stride!=0 for i in top) or m["menu_rows"]<=0
+        or m["max_target_error"]>1e-7 or len(top)!=n_top):
         raise ValueError("Invalid bank or proposal audit "+str(raw))
     values,counts=[],[]
     with gzip.open(raw,'rb') as f:
         for i,line in enumerate(f):
             r=json.loads(line)
-            if r["draw"]!=i or r["logw"]!=r["log_reward"]-r["log_q"] or r["jumps"]!=len(r["events"])+11:
+            if r["draw"]!=i or r["logw"]!=r["log_reward"]-r["log_q"] or r["jumps"]!=len(r["events"])+SITES:
                 raise ValueError("Corrupt draw "+str(raw))
             values.append(r["logw"])
             counts.append(sum(e["kind"]=="R" for e in r["events"]))
     x=np.asarray(values)
-    if len(x)!=N or np.argsort(-x,kind="stable")[:82].tolist()!=top:
+    if len(x)!=N or np.argsort(-x,kind="stable")[:n_top].tolist()!=top:
         raise ValueError("Incomplete history or top verification set")
     return m,x,np.array(counts)
 
@@ -74,7 +84,7 @@ def check_recon(d,s,a,stage,rep,m,x,counts):
         with np.load(file) as z:
             pmf=z["count_pmf"]
             np.testing.assert_allclose(pmf,np.bincount(counts,weights=w,minlength=len(pmf)),atol=1e-11)
-            tm=z["tmrca"][np.triu_indices(6,k=1)]
+            tm=z["tmrca"][PAIRS]
         row=dict(r,arm=a,stage=stage,estimator="direct" if code=="B" else "SNIS")
         row.pop("method")
         rows.append(row)
@@ -84,15 +94,16 @@ def check_recon(d,s,a,stage,rep,m,x,counts):
 
 def collect(job):
     s,a,stage=job
-    step=10000 if stage=="final" else 5000
     d=folder("eval",s,a,stage)
     model=folder("train",s,a,stage)
     spec=load(d/"protocol.json")
-    if (spec["step"]!=step or spec["stage"]!=stage): raise ValueError("Wrong frozen stage")
+    if spec["step"]!=T or spec["stage"]!=stage: raise ValueError("Wrong frozen stage")
     if (spec["seed"]!=s or spec["arm"]!=a or spec["model"]!=load(model/"config.json")
-        or spec["checkpoint"]!=sha(model/f"step{step:06d}.pt") or spec["prefixes"]!=[8192]
-        or spec["cap"]!=10000 or spec["batch"]!=32 or spec["observation"]!=sha(ROOT/PLAN["observation"])
+        or spec["checkpoint"]!=sha(model/f"step{T:06d}.pt") or spec["prefixes"]!=[N]
+        or spec["cap"]!=EVAL["cap"] or spec["batch"]!=EVAL["batch"] or spec["observation"]!=sha(OBS)
+        or spec["rescore_batch_stride"]!=16 or spec["top_count"]!=math.ceil(N/100)
         or spec["truth"]!=sha(ROOT/"data/S4/truth/test.jsonl") or spec["training_sources"]!=load(model/"sources.json")
+        or any(sha(ROOT/k)!=digest for k,digest in spec["training_sources"].items())
         or any(sha(ROOT/k)!=digest for k,digest in spec["engines"].items())
         or len(list((d/"banks").glob("bank_*.json")))!=REPS or list((d/"failures").glob("*.json"))):
         raise ValueError("Frozen sampler settings changed or missing draws "+str(d))
@@ -139,10 +150,10 @@ def arm_means(fits):
 
 def run():
     jobs=[(s,a,t) for a in ARMS for t in STAGES for s in SEEDS]
-    with ProcessPoolExecutor(max_workers=6) as pool:
+    with ProcessPoolExecutor(max_workers=min(len(jobs),6)) as pool:
         raw=list(pool.map(collect,jobs))
     if len({load(folder("train",s,a,t)/"config.json")["device"] for s,a,t in jobs}) != 1:
-        raise ValueError("Use one training device type for paired comparisons")
+        raise ValueError("Use one training device type across seeds")
     fits=save("per_fit",[r[0] for r in raw])
     save("banks",[row for _,b,_ in raw for row in b])
     bio=save("reconstruction",[row for _,_,c in raw for row in c])

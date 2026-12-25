@@ -35,3 +35,11 @@ def test_fifo(mode):
 def test_no_replay():
     buffer = Replay(1024, "diverse")
     assert buffer.draw(0, np.random.default_rng()) == []
+
+
+def test_tuned_top_fraction():
+    paths = [Episode(OBS, (), -float(i), -2.*i) for i in range(8)]
+    rng = np.random.default_rng(42)
+    replay = Replay(8, "high_weight", top_fraction=.25)
+    replay.add(paths, rng)
+    assert set(replay.draw(2, rng)) == set(paths[-2:])

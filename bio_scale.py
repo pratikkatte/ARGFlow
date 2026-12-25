@@ -1,8 +1,8 @@
-"""Paired E5.5 reconstructions for two SubTB settings and five seeds.
+"""Compare direct sampling and importance-weighted S4 reconstructions.
 
 Within each bank, method B uses all draws directly and method C reweights
 those same draws with raw self-normalized importance weights. These method
-codes are independent of the training arm (A or B).
+codes are independent of the training arm.
 
 Tree scores cover every base of the region and all unordered pairs. Each local
 tree contributes at its two endpoints to a difference array. This lets us
@@ -28,14 +28,10 @@ for variable in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS',
 import numpy as np
 
 import biology
+from configuration import ROOT as HERE, OUT, PLAN
 from importance import normalize
 
 
-HERE = Path(__file__).resolve().parent
-STAGE = os.environ.get('ARGFLOW_STAGE','final')
-if STAGE not in ('mid','final'): raise ValueError('Bad evaluation stage')
-SUBDIR = 'mid' if STAGE=='mid' else 'eval'
-PLAN = json.loads((HERE / 'protocol.json').read_text())
 OBS = HERE / PLAN['observation']
 TRUTH = HERE / 'data/S4/truth/test.jsonl'
 SEEDS, ARMS = tuple(PLAN['seeds']), tuple(PLAN['arms'])
@@ -189,11 +185,12 @@ def protocol(root, seed, arm):
     spec = json.loads(path.read_text())
     keys = [[PLAN['evaluation']['master'], seed, PLAN['evaluation']['key_step'], i] for i in range(REPS)]
     if (spec['seed'] != seed or spec['arm'] != arm or spec['model']['seed'] != seed
+            or spec['stage'] != 'final' or spec['step'] != PLAN['updates']
             or spec['truth'] != digest(TRUTH) or spec['observation'] != digest(OBS)
             or spec['prefixes'] != [N] or spec['keys'] != keys):
-        raise ValueError(f'Sampler protocol differs from E5.5 biological task in {seed}/{arm}')
+        raise ValueError(f'Sampler protocol differs from the S4 biological task in {seed}/{arm}')
     sources = {str(p.relative_to(HERE)): digest(p) for p in (
-        OBS, TRUTH, HERE/'protocol.json', path, Path(__file__).resolve(),
+        OBS, TRUTH, HERE/'config.yaml', HERE/'configuration.py', path, Path(__file__).resolve(),
         HERE/'biology.py', HERE/'importance.py',
         HERE/'simulation/hudson.py', HERE/'evaluation/calibration.py')}
     return sources, spec['keys'], spec['checkpoint']
@@ -213,15 +210,15 @@ def score_all(parent, wait, workers):
     if actual['name'] != obs['name']:
         raise ValueError('Observation and truth names differ')
     truth = biology.project(obs, actual['events'])
-    roots = {(s, a): parent / SUBDIR / str(s) / a for s in SEEDS for a in ARMS}
+    roots = {(s, a): parent / 'eval' / str(s) / a for s in SEEDS for a in ARMS}
     pending = {(s, a, i) for s, a in roots for i in range(REPS)}
     results = []
     protocols = {}
-    print(f'E5.5 biological scoring started for {len(pending)} banks with {workers} workers',
+    print(f'S4 biological scoring started for {len(pending)} banks with {workers} workers',
           flush=True)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         while pending:
-            failure = next((parent / SUBDIR).glob('*/*/failures/*.json'), None)
+            failure = next((parent / 'eval').glob('*/*/failures/*.json'), None)
             if failure:
                 raise RuntimeError(f'Sampling reported a failure in {failure}')
             jobs = {}
@@ -245,7 +242,7 @@ def score_all(parent, wait, workers):
                 if not wait:
                     raise FileNotFoundError(f'Waiting for {len(pending)} complete banks')
                 time.sleep(5)
-    results.sort(key=lambda row: (row['seed'], ARMS.index(row['arm']), row['rep'], row['method']))
+    results.sort(key=lambda row: (SEEDS.index(row['seed']), ARMS.index(row['arm']), row['rep'], row['method']))
     if [(r['seed'], r['arm'], r['rep'], r['method'], r['n']) for r in results] != [
             (s, a, i, m, N) for s, a in roots for i in range(REPS) for m in 'BC']:
         raise ValueError('Unexpected seed, arm, method, replicate or budget')
@@ -254,7 +251,7 @@ def score_all(parent, wait, workers):
             raise ValueError(f'Inputs changed during scoring in {seed}/{arm}')
         write_rows(root / 'bio' / 'metrics.csv',
                    [r for r in results if r['seed'] == seed and r['arm'] == arm])
-    write_rows(parent / (STAGE+'_biology.csv'), results)
+    write_rows(parent / 'final_biology.csv', results)
     print(f'{len(results)} paired biological score rows across {len(SEEDS)} seeds '
           f'and {len(ARMS)} arms', flush=True)
 
@@ -265,7 +262,7 @@ def main():
                         help='Wait for each complete bank while sampling proceeds')
     parser.add_argument('--workers', type=int, default=2, choices=(1, 2))
     args = parser.parse_args()
-    score_all(HERE / 'results', args.wait, args.workers)
+    score_all(OUT, args.wait, args.workers)
 
 
 if __name__ == '__main__':

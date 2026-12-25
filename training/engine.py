@@ -14,46 +14,26 @@ from training import network,read_checkpoint
 from training.paths import rollout,rescore,CapExceeded
 from training.replay import Replay
 
-ARMS={'G1':('TB','source'),'G2':('SubTB','shared'),'G3':('SubTB','separate'),
-      'G4':('SubTB','detached'),'G5':('DB','shared'),'G6':('Hybrid','shared'),
-      'VI':('VI','source'),'oracle-db':('DB','shared'),'oracle-sub':('SubTB','shared')}
-DEFAULT=dict(variant='A',flow_penalty=0.,policy_penalty=0.,arm='G1',data='data/S0.jsonl',out='results/demo',steps=240,seed=7,width=32,depth=2,
-             device='cpu',threads=1,amp=False,flow_prior=True,mutation_base='unit',pair_features=True,
-             batch=16,accum=1,lr=.001,flow_lr=.002,clip=10.,lam=.9,tb_weight=.25,
-             chunk=512,save_every=60,cap=10000,explore=0,replay=0,capacity=1024,
-             replay_mode='diverse',curriculum=0,log_every=25,wandb=False,hybrid_flow='separate',split_scale=1.,decay_steps=None)
-
 
 def configure(options):
-    unknown=set(options)-set(DEFAULT)
-    if unknown: raise ValueError(f'Unknown keys {unknown}')
-    cfg={**DEFAULT,**options}
-    cfg['objective'],cfg['flow']=ARMS[cfg['arm']]
-    if cfg['arm']=='G6':
-        cfg['flow']=cfg['hybrid_flow']
-        if cfg['flow']=='source': raise ValueError('Hybrid requires interior continuation')
-    if cfg['arm']=='VI' and (cfg['replay'] or cfg['explore']):
-        raise ValueError('Score-function VI requires fresh on-policy draws')
-    if not (cfg['replay']>=0 and cfg['explore']>=0 and cfg['batch']>cfg['replay']+cfg['explore']):
-        raise ValueError('At least one fresh policy path required')
-    if any(cfg[k]<1 for k in ['steps','accum','cap','chunk','save_every','log_every','threads']):
-        raise ValueError('Expected positive counts')
-    if cfg['replay_mode'] not in ('legacy','reservoir','length','count','reward','diverse','high_weight','uniform_fifo'):
-        raise ValueError('Unknown replay mode')
-    if cfg['curriculum']<0 or not 0<=cfg['lam']<=1:
-        raise ValueError('Invalid curriculum period or lambda')
-    if cfg['replay'] and cfg['capacity']<1: raise ValueError('Empty replay capacity')
-    if cfg['tb_weight']<0 or cfg['clip']<=0: raise ValueError('Invalid loss or gradient clipping')
-    if cfg['variant'] not in ('A','B') or cfg['accum']!=1:
-        raise ValueError('Unknown experiment or accumulation')
-    if cfg['policy_penalty'] and (cfg['replay'] or cfg['explore']):
-        raise ValueError('Refinement requires on-policy paths')
-    expected={'A':('SubTB',.90,0.),'B':('SubTB',.99,0.)}
-    if (cfg['objective'],cfg['lam'],cfg['tb_weight'])!=expected[cfg['variant']]:
-        raise ValueError('Wrong factorial cell')
-    if (cfg['flow'],cfg['replay_mode'],cfg['capacity'],cfg['replay'],cfg['batch'])!=('shared','high_weight',256,2,8):
-        raise ValueError('Architecture or replay mismatch')
-    if (cfg['steps'],cfg['decay_steps'])!=(10000,10000): raise ValueError('Wrong schedule')
+    """Resolve the ICML shared-encoder SubTB run and check replay support."""
+    cfg = dict(options, objective="SubTB", flow="shared", flow_penalty=0.,
+               policy_penalty=0., accum=1, curriculum=0, wandb=False, split_scale=1.)
+    if cfg["arm"] != "G2" or cfg["tb_weight"] != 0 or cfg["hybrid_flow"] != "shared":
+        raise ValueError("Use G2 with a shared encoder and no additional TB term")
+    if not 0 <= cfg["lam"] <= 1 or cfg["steps"] != cfg["decay_steps"]:
+        raise ValueError("Use lambda in [0, 1] and decay over the full schedule")
+    if cfg["explore"] != 0 or cfg["mutation_base"] != "unit":
+        raise ValueError("This policy audit requires fresh policy draws and unit mutation base")
+    if cfg["replay_mode"] not in ("high_weight", "uniform_fifo"):
+        raise ValueError("Expected high_weight or uniform_fifo replay")
+    if not 0 < cfg["replay_top_fraction"] <= 1:
+        raise ValueError("replay_top_fraction must be in (0, 1]")
+    eligible = cfg["capacity"]
+    if cfg["replay_mode"] == "high_weight":
+        eligible = math.ceil(cfg["replay_top_fraction"] * eligible)
+    if not 0 <= cfg["replay"] <= min(eligible, cfg["batch"] - 2):
+        raise ValueError("Replay must fit the eligible pool and leave two fresh paths for variance estimates")
     return cfg
 
 
@@ -88,8 +68,7 @@ def atomic_save(obj,path):
     tmp.replace(path)
 
 
-def train(options,resume=None,init=None,stop=None):
-    if resume and init: raise ValueError('Use either resume or fresh optimizer adaptation')
+def train(options,resume=None,stop=None):
     if resume:
         saved=read_checkpoint(resume)
         if options: raise ValueError('Resume restores all settings including device and schedule')
@@ -107,33 +86,22 @@ def train(options,resume=None,init=None,stop=None):
     random.seed(seed);torch.manual_seed(seed)
     rng=np.random.default_rng(seed)
     observations=read_data(cfg['data'])
-    if cfg['curriculum']: observations.sort(key=lambda o:(o.n,o.m,o.length))
     obs_map={o.name:o for o in observations}
     dataset=[o.to_dict() for o in observations]
     oracle=None
-    if init or cfg['flow']!='shared' or cfg['arm'] not in ('G2','G6'):
-        raise ValueError('E5.5 requires a shared encoder from scratch')
     model=network(cfg).to(device)
-    if model.flow_encoder is not None or sum(p.numel() for p in model.parameters())!=42383:
-        raise ValueError('Unexpected model size or encoder')
-    if init:
-        start_ck=read_checkpoint(init)
-        start_ck['config'].setdefault('split_scale',1.)
-        if any(start_ck['config'][k]!=cfg[k] for k in
-               ('arm','flow','width','depth','pair_features','flow_prior','mutation_base','split_scale')):
-            raise ValueError('Adaptation requires identical architecture and arm')
-        model.load_state_dict(start_ck['model'])
+    if model.flow_encoder is not None:
+        raise ValueError("Expected a single shared encoder")
     parameters={'encoder':[],'policy':[],'flow':[]}
     for name,p in model.named_parameters():
         group='encoder' if name.startswith('encoder.') else 'flow' if name.startswith('flow') else 'policy'
-        if group=='flow' and (oracle or cfg['arm']=='VI'): p.requires_grad_(False)
-        else: parameters[group].append(p)
+        parameters[group].append(p)
     opt=torch.optim.Adam([dict(params=v,lr=cfg['flow_lr'] if k=='flow' else cfg['lr'])
                           for k,v in parameters.items() if v])
     horizon=cfg['decay_steps'] or cfg['steps']
     scheduler=torch.optim.lr_scheduler.LambdaLR(opt,lambda i: .55+.45*math.cos(math.pi*min(i,horizon)/horizon))
     out=Path(cfg['out'])
-    replay=Replay(cfg['capacity'],cfg['replay_mode'])
+    replay=Replay(cfg['capacity'],cfg['replay_mode'],cfg['replay_top_fraction'])
     history=[]
     if resume:
         if dataset!=saved['observations']: raise ValueError('Training observations changed')
@@ -150,13 +118,9 @@ def train(options,resume=None,init=None,stop=None):
             raise ValueError('A newer training state exists')
     else:
         out.mkdir(parents=True,exist_ok=False)
-        cfg['initialized_from']=str(init) if init else None
+        cfg['initialized_from']=None
         cfg['parameters']=sum(p.numel() for p in model.parameters() if p.requires_grad)
         (out/'config.json').write_text(json.dumps(cfg,indent=2))
-    handle=None
-    if cfg['wandb']:
-        import wandb
-        handle=wandb.init(project='argflow-scalable',config=cfg,dir=str(out.resolve()))
     def save():
         snap=dict(config=cfg,model=model.state_dict(),step=len(history))
         if len(history)%500==0 or len(history)==end:
@@ -179,8 +143,6 @@ def train(options,resume=None,init=None,stop=None):
             for _ in range(cfg['accum']):
                 reused=replay.draw(cfg['replay'],rng)
                 pool=len(dataset)
-                if cfg['curriculum']:
-                    pool=min(pool,1+int((pool-1)*(it-1)/cfg['curriculum']))
                 chosen=[observations[j] for j in rng.integers(pool,size=cfg['batch']-len(reused))]
                 tick=time.perf_counter()
                 try:
@@ -204,9 +166,7 @@ def train(options,resume=None,init=None,stop=None):
                 loss=objective(q,k,v,mask,cfg['objective'],cfg['lam'],cfg['tb_weight'],groups)
                 # Keep the production objective and its reduction order unchanged.
                 tb=objective(q,k,v,mask,'TB')
-                sub=loss if cfg['objective']=='SubTB' else objective(q,k,v,mask,'SubTB',cfg['lam'])
-                if not torch.allclose(loss.detach(),sub.detach()+cfg['tb_weight']*tb.detach(),rtol=1e-11,atol=1e-12):
-                    raise ArithmeticError('Loss decomposition failed')
+                sub=loss
                 current=((k.detach()-q.detach())*mask).sum(1)
                 stats_extra=dict(subtb=sub.item(),tb=tb.item(),logw_var=current.var().item(),
                     fresh_logw_var=current[:len(paths)].var().item(),log_z=v[0,0].item())
@@ -254,9 +214,7 @@ def train(options,resume=None,init=None,stop=None):
                        logq_max_error=max_q_diff)
             history.append(row)
             print(json.dumps(row,allow_nan=False),file=stream,flush=True)
-            if handle: handle.log(row)
             if it%cfg['log_every']==0 or it==end:
                 print(out,it,round(elapsed,2),'s',round(row['loss'],5),'loss',row['longest'],'max jumps',flush=True)
             if it%cfg['save_every']==0 or it==end: save()
-    if handle: handle.finish()
     return model,history

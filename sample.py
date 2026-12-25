@@ -1,4 +1,4 @@
-"""E5.5 frozen-policy evaluation. Run with python3 -B sample.py --workers 12."""
+"""Evaluate each final policy on independent banks of timed ARGs on CPU."""
 import os
 for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','VECLIB_MAXIMUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
     os.environ[name]='1'
@@ -13,28 +13,24 @@ import heapq
 import json
 import math
 import multiprocessing
-from pathlib import Path
 import time
 
 import numpy as np
 import torch
 
 from checks import path_check
+from configuration import ROOT, OUT, PLAN, training_settings
 from environment import read_data
-from training import load_policy, read_checkpoint
+from training import load_policy, read_checkpoint, network
 from training.engine import configure
 from training.paths import rollout, rescore, CapExceeded
 
-ROOT = Path(__file__).resolve().parent
-TRAIN = ROOT/'results/train'
-STAGE = os.environ.get('ARGFLOW_STAGE','final')
-if STAGE not in ('mid','final'): raise ValueError('Bad evaluation stage')
-EVAL = ROOT/'results'/('mid' if STAGE=='mid' else 'eval')
-PLAN = json.loads((ROOT/'protocol.json').read_text())
+TRAIN = OUT/'train'
+EVAL = OUT/'eval'
 OBS = ROOT/PLAN['observation']
 TRUTH = ROOT/'data/S4/truth/test.jsonl'
 SEEDS, ARMS = PLAN['seeds'], list(PLAN['arms'])
-STEP = 5000 if STAGE=='mid' else PLAN['updates']
+STEP = PLAN['updates']
 EVAL_SPEC = PLAN['evaluation']
 DRAWS, COUNT = EVAL_SPEC['draws'], EVAL_SPEC['banks']
 MASTER, BATCH, CAP = EVAL_SPEC['master'], EVAL_SPEC['batch'], EVAL_SPEC['cap']
@@ -42,7 +38,7 @@ STRIDE = 16
 
 
 def key(seed, rep):
-    # Common random numbers across arms, independent streams across banks and seeds.
+    # Keep the stream identifier independent of the training schedule.
     return [MASTER, seed, EVAL_SPEC['key_step'], rep]
 
 
@@ -64,35 +60,36 @@ def protocol(seed, arm):
     if seed not in SEEDS or arm not in ARMS:
         raise ValueError('Unregistered training run')
     old = json.loads((ROOT/'reference/e51.json').read_text())
-    sources = {k: sha(ROOT/k) for k in old['engines'] if k != 'sample.py'}
-    if any(old['engines'][k] != v for k,v in sources.items()):
-        raise ValueError('Inference code mismatch')
     if (sha(OBS),sha(TRUTH)) != (old['observation'],old['truth']):
         raise ValueError('Input mismatch')
     ck = checkpoint(seed, arm)
     launch = ck.parent.parent/(arm+'.inputs.json')
     stamp = json.loads(launch.read_text())
-    if STAGE=='final' and json.loads((ck.parent/'sources.json').read_text())!=stamp:
+    if json.loads((ck.parent/'sources.json').read_text())!=stamp:
         raise ValueError('Training provenance mismatch')
     if not stamp or any(sha(ROOT/k) != v for k,v in stamp.items()):
         raise ValueError('Training sources changed')
-    cfg = json.loads((ROOT/'e5_config.json').read_text())['training']
+    # Tuned policies must match their own training code. Independent S4
+    # scoring code is checked against the frozen benchmark implementation.
+    sources = {k: sha(ROOT/k) for k in old['engines']}
+    for path, digest in sources.items():
+        if path != 'sample.py' and digest != stamp.get(path, old['engines'][path]):
+            raise ValueError(f'Inference code mismatch at {path}')
     # Fits may have been launched with --device on an allocated GPU. Keep the
     # reference inference stream on CPU, including when loading a CUDA fit.
     recorded = json.loads((ck.parent/'config.json').read_text())
     if recorded['device'] not in ('cpu','cuda'):
         raise ValueError('Unexpected training device')
-    cfg['device'] = recorded['device']
-    cfg.update(seed=seed, variant=arm, out=str(ck.parent.relative_to(ROOT)), **PLAN['arms'][arm])
-    expected = dict(configure(cfg), initialized_from=None, parameters=old['model']['parameters'])
+    expected = configure(training_settings(seed, device=recorded['device']))
+    model = network(expected)
+    expected.update(initialized_from=None, parameters=sum(p.numel() for p in model.parameters()))
     d = read_checkpoint(ck)
-    if d['step'] != STEP or expected['steps'] != 10000 or d['config'] != expected or recorded != expected:
+    if d['step'] != STEP or expected['steps'] != STEP or d['config'] != expected or recorded != expected:
         raise ValueError(f'Checkpoint and registered configuration differ for {seed}/{arm}')
-    if MASTER != 561210: raise ValueError('Must match E5.3 bank streams')
+    model.load_state_dict(d['model'])
     if not EVAL_SPEC['paired_keys'] or DRAWS % BATCH:
         raise ValueError('Expected paired full batches')
-    sources['sample.py'] = sha(ROOT/'sample.py')
-    return dict(stage=STAGE, step=STEP, seed=seed, arm=arm, checkpoint=sha(ck), observation=sha(OBS), truth=sha(TRUTH),
+    return dict(stage='final', step=STEP, seed=seed, arm=arm, checkpoint=sha(ck), observation=sha(OBS), truth=sha(TRUTH),
                 model=d['config'], torch=str(torch.__version__), numpy=np.__version__,
                 engines=sources, training_sources=stamp, keys=[key(seed,i) for i in range(COUNT)],
                 prefixes=[DRAWS], batch=BATCH, cap=CAP, rescore_batch_stride=STRIDE,
@@ -240,7 +237,7 @@ def run_bank(seed, arm, rep, digest):
 
 def ready_checkpoints(seeds=SEEDS, arms=ARMS):
     return [(s,a) for s in seeds for a in arms if checkpoint(s,a).is_file()
-            and (STAGE=='mid' or (checkpoint(s,a).parent/'sources.json').is_file())]
+            and (checkpoint(s,a).parent/'sources.json').is_file()]
 
 
 def evaluate(workers, pairs, limit=COUNT):
