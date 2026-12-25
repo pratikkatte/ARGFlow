@@ -46,11 +46,12 @@ def test_bank_device_and_reproducibility(tmp_path, monkeypatch, sampler_runtime,
     if device == "cuda":
         monkeypatch.setitem(sample.EVAL_SPEC, "rollout_backend", "tensor")
 
-    seen = []
+    seen, runners = [], []
     rollout = sample.rollout
 
     def check_rollout(model, *args, **kwargs):
         seen.append(next(model.parameters()).device.type)
+        runners.append(kwargs["runner"])
         return rollout(model, *args, **kwargs)
 
     def check_density(path, events):
@@ -95,6 +96,8 @@ def test_bank_device_and_reproducibility(tmp_path, monkeypatch, sampler_runtime,
         torch.cuda.manual_seed(9081)
     assert first == draw("repeat", 0)
     assert seen == [device] * 3
+    if device == "cuda":
+        assert runners[0] is not None and runners[0] is runners[1] is runners[2]
 
 
 def test_unavailable_gpu_fails_before_checkpoint_load(monkeypatch):

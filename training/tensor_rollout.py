@@ -1,4 +1,5 @@
-"""Batched Hudson rollouts with fixed-size device buffers and sparse replay."""
+"""Batched Hudson rollouts with reusable CUDA graphs and bounded state traces."""
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -18,13 +19,14 @@ def make_runner(model, observations, batch, backend='auto', explore=0):
     supported = (len(observations) == 1 and not explore and obs.n <= 16
                  and obs.m <= 64 and obs.length <= 2**31 and batch <= 512)
     if not supported:
-        if backend == 'tensor':
+        if backend in ('tensor', 'compiled'):
             raise ValueError('Tensor rollout needs one observation, <=16 haplotypes, <=64 sites, '
                              'length <=2**31, batch <=512 and explore=0')
         return None
     if backend == 'auto' and batch < 32:
         return None
-    return TensorRollout(model, obs, batch, K=max(obs.n+4, 14))
+    return TensorRollout(model, obs, batch, K=max(obs.n+4, 14), grow=True,
+                         compiled=backend == 'compiled')
 
 
 def _fields(state):
@@ -36,12 +38,30 @@ def _copy(dst, src):
         target.copy_(value)
 
 
+def _capture(device, advance, compiled):
+    # Warm-up has no random draws. Reset all inputs before the first replay.
+    if compiled:
+        advance = torch.compile(advance, dynamic=False, fullgraph=True)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            advance()
+    torch.cuda.current_stream(device).wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        outputs = advance()
+    return graph, outputs
+
+
 class TensorRollout:
-    """One graph per model and observation. Model weights are read on every replay."""
+    """A narrow graph and an optional wider one, both reading live model weights."""
     window = 8
 
-    def __init__(self, model, obs, batch, K=14, S=16):
+    def __init__(self, model, obs, batch, K=14, S=16, *, grow=False, compiled=False):
         self.model, self.obs, self.batch = model, obs, batch
+        self.grow, self.wide = grow, None
+        self.compiled = compiled
         device = self.device = next(model.parameters()).device
         self.builder = FeatureBuilder(obs, device, K, S, model.pair_features, model.mutation_base)
         self.policy = DensePolicy(model, obs, device, K)
@@ -55,14 +75,17 @@ class TensorRollout:
         self.rates = torch.tensor([1., obs.rho, obs.kappa], device=device, dtype=torch.float64).log()
         self.bad = torch.zeros((), device=device, dtype=torch.bool)
         self.graph = None
+        self.replay = None
         self.menu_rows = 0
         # Bound saved pre-action states even when one unusually long path
         # keeps the whole padded batch alive. Sparse replay needs only actions.
         state_bytes = sum(x.nbytes for x in _fields(self.state))
-        self.trace_depth = (256 << 20) // state_bytes
+        budget = 256 << 20
         if device.type == 'cuda':
             total = torch.cuda.get_device_properties(device).total_memory
-            self.activation_limit = min(4 << 30, total // 3)
+            budget = min(1280 << 20, total // 48)
+            self.activation_limit = min(16 << 30, total // 4)
+        self.trace_depth = budget // state_bytes
 
     def _advance(self):
         state = self.state
@@ -100,72 +123,106 @@ class TensorRollout:
         running = ((nxt.bits != 0) & (nxt.bits != self.obs.full)).any((1, 2))
         self.bad.logical_or_((invalid | (~running & nxt.pending.any(1))).any())
         _copy(state, nxt)
-        record = torch.stack((kind, i, j, weight, behavior), 1)
+        record = torch.stack((kind, i, j, weight, behavior, f.rate), 1)
         return record.masked_fill(~active[:, None], 0.), active, running.any()
 
-    def _capture(self):
-        # Warm-up has no random draws. Reset all inputs before the first replay.
-        stream = torch.cuda.Stream(device=self.device)
-        stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                self._advance()
-        torch.cuda.current_stream(self.device).wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            self.outputs = self._advance()
-        self.graph = graph
+    def _prepare(self):
+        if self.device.type == 'cuda' and self.graph is None:
+            self.graph, self.outputs = _capture(self.device, self._advance, self.compiled)
+        self.bad.zero_()
+
+    def _wider_runner(self):
+        # Pay for the larger buffers only on demand. Occasional overflows
+        # should not trigger a second full policy compilation.
+        if self.wide is None:
+            _, K, S = self.state.bits.shape
+            self.wide = TensorRollout(self.model, self.obs, self.batch, max(K, 20), max(S, 40))
+        return self.wide
+
+    def _expand(self, history, masks, states):
+        """Retry just the frozen transitions, retaining every draw in the window."""
+        _, K, S = self.state.bits.shape
+        wide = self._wider_runner()
+        wide._prepare()
+        _, k, s = wide.state.bits.shape
+
+        def pad(fields):
+            return (*(F.pad(x, (0, s-S, 0, k-K)) for x in fields[:3]), *fields[3:])
+
+        if len(history) > wide.trace_depth:
+            states = None
+        if states is not None:
+            for t, fields in enumerate(states):
+                states[t] = pad(fields)
+        # Before this single expansion all masks are contiguous prefixes.
+        # Each frozen row retains the state just before its own last jump.
+        fields = pad(_fields(self.state))
+        state = BatchedState(*fields[:-1], torch.zeros_like(self.state.overflow), self.obs)
+        last = torch.stack(masks).sum(0).clamp_min(1)-1
+        actions = torch.stack(history)[last, self.rows, :3].long()
+        _copy(wide.state, state.step(*actions.unbind(1), self.state.overflow))
+        return wide, states
+
+    def _window(self, n, generator, states, history, masks):
+        noise = self.noise.new_empty((n, *self.noise.shape)).exponential_().log_()
+        links = torch.randint(1 << 62, (n, 2, self.batch), device=self.device, generator=generator)
+        for t in range(n):
+            if states is not None:
+                states.append(tuple(x.clone() for x in _fields(self.state)))
+            self.noise.copy_(noise[t])
+            self.random_links.copy_(links[t])
+            if self.graph is not None:
+                self.graph.replay()
+                record, active, running = self.outputs
+                record, active = record.clone(), active.clone()
+            else:
+                record, active, running = self._advance()
+            history.append(record)
+            masks.append(active)
+        return torch.stack((running, self.state.overflow.any(), self.bad)).tolist()
 
     @torch.no_grad()
-    def draw(self, batch, rng, cap, scores=None):
+    def draw(self, batch, rng, cap, scores=None, *, clock_rates=None):
         """Return episodes after a bulk download. Poll completion once per window."""
         if not 0 < batch <= self.batch or cap < 1:
             raise ValueError('Invalid tensor rollout batch or cap')
-        if self.device.type == 'cuda' and self.graph is None:
-            self._capture()
+        self._prepare()
         _copy(self.state, self.initial)
         # Replay can reduce the fresh batch without requiring a second graph.
         self.state.bits[batch:].zero_()
         self.state.right[batch:].zero_()
         self.state.pending[batch:].zero_()
-        self.bad.zero_()
+        runner = self
         generator = torch.Generator(device=self.device)
         generator.manual_seed(int(rng.integers(1 << 63)))
         history, masks = [], []
         states = [] if scores is not None else None
         for start in range(0, cap, self.window):
             n = min(cap-start, self.window)
-            if start+n > self.trace_depth:
+            if start+n > runner.trace_depth:
                 states = None
-            noise = self.noise.new_empty((n, *self.noise.shape)).exponential_().log_()
-            links = torch.randint(1 << 62, (n, 2, self.batch), device=self.device, generator=generator)
-            for t in range(n):
-                if states is not None:
-                    states.append(tuple(x.clone() for x in _fields(self.state)))
-                self.noise.copy_(noise[t])
-                self.random_links.copy_(links[t])
-                if self.graph is not None:
-                    self.graph.replay()
-                    record, active, running = self.outputs
-                    record, active = record.clone(), active.clone()
-                else:
-                    record, active, running = self._advance()
-                history.append(record)
-                masks.append(active)
-            running, overflow, bad = torch.stack((running, self.state.overflow.any(), self.bad)).tolist()
+            running, overflow, bad = runner._window(n, generator, states, history, masks)
             if bad:
                 raise ArithmeticError('Invalid tensor rollout support, reward, link draw or terminal state')
+            if overflow and runner.grow and start+n < cap:
+                runner, states = runner._expand(history, masks, states)
+                continue
             if overflow or not running:
                 break
         records = torch.stack(history)[:, :batch]
         valid = torch.stack(masks)[:, :batch]
         rows = records.transpose(0, 1).contiguous().cpu().numpy()
-        lengths = valid.sum(0).tolist()
+        if runner is not self:
+            # Frozen rows can have a gap before continuing on the wider graph.
+            rows = [row[mask] for row, mask in zip(rows, valid.T.cpu().numpy())]
+            lengths = list(map(len, rows))
+        else:
+            lengths = valid.sum(0).tolist()
         self.menu_rows = sum(lengths)
         episodes = []
         for row, length in zip(rows, lengths):
             actions = tuple(Action('CRM'[int(k)], int(i), int(j)) for k, i, j in row[:length, :3])
-            reward, behavior = row[:length, 3:].sum(0)
+            reward, behavior = row[:length, 3:5].sum(0)
             episodes.append(Episode(self.obs, actions, float(reward), float(behavior)))
         if overflow or running:
             # Overflowed rows freeze immediately after recording the triggering
@@ -173,19 +230,103 @@ class TensorRollout:
             from .paths import rollout
             return rollout(self.model, [self.obs]*batch, rng, cap, _prefix=episodes)
         if states is not None:
-            end = max(lengths)
-            scores.trace = TensorTrace(self, episodes, states[:end], records[:end], valid[:end])
+            scores.trace = TensorTrace(runner, episodes, states, records, valid)
+        if clock_rates is not None:
+            # A sparse continuation lacks a complete device clock. Only
+            # export rates when every action was generated by the graph.
+            clock_rates.extend(row[:length, 5].tolist() for row, length in zip(rows, lengths))
         return episodes
+
+    @torch.no_grad()
+    def replay_trace(self, paths):
+        """Reconstruct saved jumps without sampling or reusing old policy scores."""
+        depth = max(p.size for p in paths)
+        if (len(paths) > self.batch or depth > self.trace_depth
+                or any(p.obs != self.obs or not p.size for p in paths)):
+            return None
+        if self.replay is None or len(self.replay.actions) != len(paths):
+            self.replay = _ReplaySteps(self, len(paths))
+        return self.replay.trace(self, paths, depth)
+
+
+class _ReplaySteps:
+    """One transition graph for a batch of recorded actions, with no neural calls."""
+    def __init__(self, runner, batch):
+        device = runner.device
+        K, S = runner.state.bits.shape[1:]
+        self.state = BatchedState.initial(runner.obs, batch, device, K, S)
+        self.actions = torch.full((batch, 3), -1, device=device, dtype=torch.long)
+        self.bad = torch.zeros((), device=device, dtype=torch.bool)
+        self.graph = None
+        if device.type == 'cuda':
+            self.graph, _ = _capture(device, self._advance, runner.compiled)
+
+    def _advance(self):
+        state = self.state
+        kind, i, j = self.actions.unbind(1)
+        # Check indices before stepping. Legal pair and mutation support are
+        # checked by the masked policy during differentiable rescoring.
+        line = i.clamp(0, state.bits.shape[1]-1)[:, None]
+        first = state.left[:, :, 0].gather(1, line).flatten()
+        last = state.right.amax(-1).gather(1, line).flatten()
+        terminal = ((state.bits == 0) | (state.bits == state.obs.full)).all((1, 2))
+        bad = ((kind >= 0) & terminal
+               | (kind == 0) & ((i < 0) | (i >= j) | (j >= state.counts))
+               | (kind == 1) & ((i < 0) | (i >= state.counts) | (j <= first) | (j >= last))
+               | (kind == 2) & ((i < 0) | (i >= state.obs.m) | (j != -1)))
+        self.bad.logical_or_(bad.any())
+        _copy(state, state.step(kind, i, j, (kind >= 0) & ~bad))
+
+    def trace(self, runner, paths, depth):
+        # Transfer all exact links and ordered pairs at once. The sentinel
+        # freezes completed rows while the remaining paths continue.
+        actions = np.full((depth, len(paths), 3), -1, dtype=np.int64)
+        kinds = {'C': 0, 'M': 2}
+        if runner.obs.rho:
+            kinds['R'] = 1
+        for b, p in enumerate(paths):
+            if any(type(a) is not Action or a.stop != -1 or a.kind not in kinds
+                   or type(a.i) is not int or type(a.j) is not int
+                   or not 0 <= a.i < (1 << 31) or not -1 <= a.j < (1 << 31)
+                   for a in p.actions):
+                return None
+            actions[:p.size, b] = [(kinds[a.kind], a.i, a.j) for a in p.actions]
+        records = torch.from_numpy(actions).to(runner.device, non_blocking=True)
+        for dst, src in zip(_fields(self.state), _fields(runner.initial)):
+            dst.copy_(src[:len(paths)])
+        self.bad.zero_()
+        states = []
+        for row in records:
+            states.append(tuple(x.clone() for x in _fields(self.state)))
+            self.actions.copy_(row)
+            if self.graph is None:
+                self._advance()
+            else:
+                self.graph.replay()
+        s = self.state
+        unfinished = ((s.bits != 0) & (s.bits != s.obs.full)).any() | s.pending.any()
+        overflow, invalid = torch.stack((s.overflow.any(), self.bad | unfinished)).tolist()
+        if overflow and runner.grow:
+            return runner._wider_runner().replay_trace(paths)
+        if invalid or overflow:
+            # Let the sparse validator handle unrepresentable or malformed paths.
+            return None
+        return TensorTrace(runner, paths, states, records, records[:, :, 0] >= 0)
 
 
 class TensorTrace:
     """Rebuild selected probabilities in batches of visited pre-action states."""
     def __init__(self, runner, paths, states, records, valid):
-        self.runner, self.paths, self.valid = runner, tuple(paths), valid
-        self.indices = valid.flatten().nonzero().flatten()
-        self.actions = records.flatten(0, 1).index_select(0, self.indices)[:, :3].long()
-        self.fields = [torch.stack(xs)[:, :len(paths)].flatten(0, 1).index_select(0, self.indices)
+        self.runner, self.paths = runner, tuple(paths)
+        visits = valid.flatten().nonzero().flatten()
+        self.actions = records.flatten(0, 1).index_select(0, visits)[:, :3].long()
+        self.fields = [torch.stack(xs)[:, :len(paths)].flatten(0, 1).index_select(0, visits)
                        for xs in zip(*states)]
+        # Scatter by trajectory depth, omitting any gap during buffer growth.
+        depth = torch.arange(max(p.size for p in paths), device=valid.device)
+        self.valid = depth[:, None] < valid.sum(0)
+        positions = (valid.cumsum(0)-1)*len(paths) + torch.arange(len(paths), device=valid.device)
+        self.indices = positions.flatten().index_select(0, visits)
 
     def _score(self, actions, *fields):
         r = self.runner
@@ -235,7 +376,13 @@ class TensorTrace:
         labels = {r.obs: 0}
         groups = torch.tensor([labels.setdefault(p.obs, len(labels)) for p in batch], device=r.device)
         if tail:
-            tq, tk, tv, tm, _, _ = rescore(r.model, tail, chunk=chunk)
+            replay = r.replay_trace(tail)
+            if replay is None:
+                tq, tk, tv, tm, _, _ = rescore(r.model, tail, chunk=chunk)
+            else:
+                tq, tk, tv, tm, _, _ = replay.rescore(tail, chunk)
+                if not tq.isfinite().all():
+                    raise ValueError('Unsupported action in tensor replay')
             def combine(x, y):
                 length = max(x.shape[1], y.shape[1])
                 return torch.cat((F.pad(x, (0, length-x.shape[1])), F.pad(y, (0, length-y.shape[1]))))

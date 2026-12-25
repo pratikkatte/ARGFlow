@@ -103,7 +103,12 @@ class FeatureBuilder:
         B, K, _ = starts.shape
         m = self.obs.m
         pos = self.positions.expand(B, K, m).contiguous()
-        hits = torch.searchsorted(starts, pos, right=True)
+        if torch.compiler.is_compiling():
+            # Count the starts at or before each site. Inductor can fuse this
+            # small reduction but miscompiles searchsorted on broadcast sites.
+            hits = (starts[..., None, :] <= pos[..., None]).sum(-1)
+        else:
+            hits = torch.searchsorted(starts, pos, right=True)
         idx = (hits - 1).clamp_min(0)
         covered = (hits > 0) & (pos < state.right.gather(-1, idx))
         x = state.bits.gather(-1, idx).masked_fill(~covered, 0)

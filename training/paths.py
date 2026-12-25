@@ -53,12 +53,12 @@ class RolloutScores:
 
 @torch.no_grad()
 def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=None,
-            runner=None,_prefix=None):
-    """One batched neural call per active depth. Cache only within this rollout."""
+            runner=None,_prefix=None,clock_rates=None):
+    """Optionally collect exact per-jump clock rates for complete tensor draws."""
     if runner is not None:
         if explore or runner.model is not model or any(o != runner.obs for o in observations):
             raise ValueError('Tensor runner does not match rollout')
-        return runner.draw(len(observations),rng,cap,scores)
+        return runner.draw(len(observations),rng,cap,scores,clock_rates=clock_rates)
     states=[State.initial(o) for o in observations]
     actions=[[] for _ in states]
     reward=[0.]*len(states)

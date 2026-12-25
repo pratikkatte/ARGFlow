@@ -20,17 +20,25 @@ class Episode:
 
     def timed(self,rng):
         s=State.initial(self.obs)
+        rates=[]
+        for a in self.actions:
+            rates.append(s.rate)
+            s=s.step(a)
+        if not s.terminal: raise ValueError('Incomplete path')
+        return self.timed_from_rates(rng,rates)
+
+    def timed_from_rates(self,rng,rates):
+        """Sample durations from a validated path's pre-action physical rates."""
         assigned=[]
         out=[]
-        for a in self.actions:
+        for a,rate in zip(self.actions,rates,strict=True):
             if a.kind=='M':
                 assigned.append(a.i)
             else:
-                dt=float(rng.gamma(len(assigned)+1,1/s.rate))
+                dt=float(rng.gamma(len(assigned)+1,1/rate))
                 out.append(dict(kind=a.kind,i=a.i,j=a.j,mutations=assigned,dt=dt))
                 assigned=[]
-            s=s.step(a)
-        if assigned or not s.terminal: raise ValueError('Incomplete path')
+        if assigned: raise ValueError('Incomplete path')
         return out
 
     def packed(self):

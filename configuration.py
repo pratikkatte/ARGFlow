@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "config.yaml"
 
 # Defaults for options absent from older YAML files and checkpoints.
-ROLLOUT_BACKENDS = ("auto", "sparse", "tensor")
+ROLLOUT_BACKENDS = ("auto", "sparse", "tensor", "compiled")
 DEFAULT_ROLLOUT_BACKEND = "auto"
 TRAINING_DEFAULTS = dict(objective="SubTB", flow="shared", accum=1, split_scale=1.,
                          rollout_backend=DEFAULT_ROLLOUT_BACKEND,

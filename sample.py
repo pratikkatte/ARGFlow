@@ -191,14 +191,23 @@ def run_bank(seed, arm, rep, digest, device=DEVICE):
         record = json.loads(marker.read_text())
         validate_marker(record, seed, arm, rep, digest, dst, device)
         return record
-    model_key = (seed, arm, digest, device)
+    backend = EVAL_SPEC['rollout_backend']
+    model_key = (seed, arm, digest, device, obs, BATCH, backend)
     if model_key not in models:
         ck = checkpoint(seed, arm)
         if sha(ck) != digest:
             raise ValueError('Checkpoint changed')
-        models[model_key] = load_policy(ck, device=device)[0].requires_grad_(False)
-    model = models[model_key]
-    runner = make_runner(model, [obs], BATCH, EVAL_SPEC['rollout_backend'])
+        # Interleaved seeds can retain many private graph pools. Reclaim
+        # older models if the worker already holds a quarter of device memory.
+        if device == 'cuda':
+            limit = torch.cuda.get_device_properties(device).total_memory // 4
+            while models and torch.cuda.memory_allocated(device) >= limit:
+                del models[next(iter(models))]
+        model = load_policy(ck, device=device)[0].requires_grad_(False)
+        # Keep the captured rollout across banks. Each draw restores the
+        # initial state, and each bank seeds its own random streams below.
+        models[model_key] = model, make_runner(model, [obs], BATCH, backend)
+    model, runner = models[model_key]
     # Preserve the two NumPy streams for breakpoint links and times. CUDA
     # rollout uses Torch for actions, so reseed it per bank after model load.
     links, times = np.random.SeedSequence(key(seed, rep)).spawn(2)
@@ -231,13 +240,19 @@ def run_bank(seed, arm, rep, digest, device=DEVICE):
                 hook = model.register_forward_hook(menu_hook)
                 t = time.perf_counter()
                 try:
-                    paths = rollout(model, [obs]*BATCH, path_rng, CAP, 'unit', runner=runner)
+                    clocks = []
+                    paths = rollout(model, [obs]*BATCH, path_rng, CAP, 'unit', runner=runner,
+                                    clock_rates=clocks)
                     if runner is not None:
                         # The CUDA graph validates every legal slot before sampling.
                         info['menu_rows'] += runner.menu_rows
                     if (runner is None and not menu_checks) or (menu_checks and not torch.stack(menu_checks).all().item()):
                         raise ArithmeticError('Invalid neural support')
-                    events = [p.timed(time_rng) for p in paths]
+                    if clocks:
+                        events = [p.timed_from_rates(time_rng, rates)
+                                  for p, rates in zip(paths, clocks, strict=True)]
+                    else:
+                        events = [p.timed(time_rng) for p in paths]
                 finally:
                     hook.remove()
                 sampled += time.perf_counter()-t - (info['menu_check_seconds']-previous_audit)
