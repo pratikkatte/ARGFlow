@@ -18,6 +18,7 @@ paths:
 
 training:
   device: cuda                  # cpu or cuda
+  rollout_backend: auto         # auto, sparse or tensor
   threads: 1
   steps: 5000
   width: 32
@@ -45,7 +46,7 @@ training:
   replay_mode: high_weight      # high_weight or uniform_fifo, see README for others
   capacity: 256
   replay_top_fraction: 0.10     # Eligible fraction for high_weight replay
-  chunk: 64                     # States per neural rescoring call
+  chunk: 1024                   # States per neural rescoring call
   cap: 10000                    # Maximum decisions per trajectory
   save_every: 25                # Recovery checkpoint interval
   snapshot_every: 500           # 0 keeps only the final snapshot
@@ -55,6 +56,7 @@ training:
 # Optional for fit.py. These settings are used by the S4 evaluation scripts.
 evaluation:
   device: cuda
+  rollout_backend: auto         # auto, sparse or tensor
   master: 561210
   key_step: 5000
   banks: 2

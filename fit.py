@@ -52,7 +52,8 @@ class TrainingFiles:
 def training_sources(settings, config_digest):
     files = ["fit.py", "training/engine.py", "training/paths.py", "training/replay.py",
              "training/__init__.py", "policy/__init__.py", "policy/features.py",
-             "environment/__init__.py", "likelihood/history.py", "gfn/interventions.py",
+             "environment/__init__.py", "environment/batched.py", "training/tensor_rollout.py",
+             "policy/batched.py", "policy/dense.py", "likelihood/history.py", "gfn/interventions.py",
              "gfn/objectives.py", "configuration.py", settings["data"]]
     # Keep the manifest key stable for alternate YAML files and legacy runs.
     sources = {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in files}

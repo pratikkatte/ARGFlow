@@ -43,6 +43,8 @@ def test_bank_device_and_reproducibility(tmp_path, monkeypatch, sampler_runtime,
     monkeypatch.setattr(sample, "obs", sample.read_data(sample.OBS)[0], raising=False)
     monkeypatch.setattr(sample, "DRAWS", 16)
     monkeypatch.setattr(sample, "BATCH", 16)
+    if device == "cuda":
+        monkeypatch.setitem(sample.EVAL_SPEC, "rollout_backend", "tensor")
 
     seen = []
     rollout = sample.rollout

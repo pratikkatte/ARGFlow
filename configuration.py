@@ -11,7 +11,10 @@ ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "config.yaml"
 
 # Defaults for options absent from older YAML files and checkpoints.
+ROLLOUT_BACKENDS = ("auto", "sparse", "tensor")
+DEFAULT_ROLLOUT_BACKEND = "auto"
 TRAINING_DEFAULTS = dict(objective="SubTB", flow="shared", accum=1, split_scale=1.,
+                         rollout_backend=DEFAULT_ROLLOUT_BACKEND,
                          decay_steps=None, min_lr_ratio=.1, snapshot_every=500, probe_every=0)
 LOG_SETTINGS = ("log_every", "probe_every")
 TRAINING_KEYS = ("device threads steps width depth pair_features flow_prior mutation_base amp "
@@ -105,6 +108,7 @@ def configure(options):
         raise ValueError("Use true or false for amp, pair_features and flow_prior")
     for key, choices in {
         "device": ("cpu", "cuda"),
+        "rollout_backend": ROLLOUT_BACKENDS,
         "flow": ("shared", "detached", "separate", "source"),
         "mutation_base": ("unit", "physical"),
         "objective": ("SubTB", "Hybrid", "DB", "TB", "VI"),
@@ -181,6 +185,8 @@ def parse_config(source):
         del tr["arm"]
     _keys(tr, TRAINING_KEYS, "training", TRAINING_DEFAULTS)
     cfg["training"] = configure(tr)
+    if isinstance(cfg.get("evaluation"), dict):
+        cfg["evaluation"].setdefault("rollout_backend", DEFAULT_ROLLOUT_BACKEND)
     return cfg
 
 
@@ -207,10 +213,12 @@ def evaluation_plan():
     """Validate the additional requirements of the paired S4 evaluation only."""
     cfg = load_config()
     ev = cfg.get("evaluation")
-    _keys(ev, "device master key_step banks draws batch cap paired_keys", "evaluation")
+    _keys(ev, "device rollout_backend master key_step banks draws batch cap paired_keys", "evaluation")
     _counts(ev, "master key_step banks draws batch cap")
     if ev["device"] not in ("cpu", "cuda"):
         raise ValueError("evaluation device must be cpu or cuda")
+    if ev["rollout_backend"] not in ROLLOUT_BACKENDS:
+        raise ValueError(f"evaluation.rollout_backend must be one of {', '.join(ROLLOUT_BACKENDS)}")
     if ev["paired_keys"] is not True or ev["banks"] < 2 or ev["draws"] < 32 or ev["draws"] % ev["batch"]:
         raise ValueError("Use paired keys, at least two banks and at least 32 draws in full batches")
     return ROOT / output_directory(cfg), dict(
@@ -220,7 +228,7 @@ def evaluation_plan():
 
 def normalize_checkpoint(recorded):
     """Translate historical checkpoints for comparison without rewriting their metadata."""
-    recorded = {"files": LEGACY_FILES, **recorded}
+    recorded = {"files": LEGACY_FILES, "rollout_backend": DEFAULT_ROLLOUT_BACKEND, **recorded}
     if "arm" not in recorded:
         return recorded
     old = dict(recorded)

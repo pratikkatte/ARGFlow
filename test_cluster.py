@@ -62,7 +62,7 @@ def test_config_rejects_mistakes(tmp_path):
     with pytest.raises(ValueError, match="lam"):
         load_config(path)
     settings = dict(training_settings(sample.SEEDS[0]), batch=8, replay=2, explore=0)
-    for setting in [dict(lam=1.1), dict(replay_top_fraction=.001), dict(replay=8),
+    for setting in [dict(rollout_backend="unknown"), dict(lam=1.1), dict(replay_top_fraction=.001), dict(replay=8),
                     dict(objective="invalid"), dict(explore=7), dict(tb_weight=.01),
                     dict(flow="invalid"), dict(accum=0), dict(decay_steps=0),
                     dict(min_lr_ratio=1.1), dict(objective="VI", replay=1)]:

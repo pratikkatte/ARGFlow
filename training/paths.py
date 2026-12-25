@@ -34,6 +34,7 @@ class RolloutScores:
         self.index = {}
         self.menus = []
         self.values = []
+        self.trace = None
         self.n_actions = self.n_states = 0
 
     def evaluate(self, model, states):
@@ -51,8 +52,13 @@ class RolloutScores:
 
 
 @torch.no_grad()
-def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=None):
+def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=None,
+            runner=None,_prefix=None):
     """One batched neural call per active depth. Cache only within this rollout."""
+    if runner is not None:
+        if explore or runner.model is not model or any(o != runner.obs for o in observations):
+            raise ValueError('Tensor runner does not match rollout')
+        return runner.draw(len(observations),rng,cap,scores)
     states=[State.initial(o) for o in observations]
     actions=[[] for _ in states]
     reward=[0.]*len(states)
@@ -62,8 +68,20 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=
     cached_actions=0
     device=next(model.parameters()).device if model is not None else torch.device('cpu')
     is_prior=[model is None or i>=len(states)-explore for i in active]
-    for _ in range(cap):
+    if _prefix is not None:
+        for i,p in enumerate(_prefix):
+            actions[i]=list(p.actions)
+            behavior[i]=p.log_behavior
+            reward[i]=p.log_reward
+            for a in p.actions:
+                states[i]=states[i].step(a)
+        active=[i for i in active if not states[i].terminal]
+    for depth in range(cap):
         if not active: break
+        if _prefix is not None:
+            # Overflow can freeze rows at different depths within one window.
+            waiting=[i for i in active if len(actions[i])>depth]
+            active=[i for i in active if len(actions[i])<=depth]
         ids=[i for i in active if not is_prior[i]]
         network=list(dict.fromkeys(states[i] for i in ids if states[i] not in cache))
         if network:
@@ -110,14 +128,21 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=
         if cached_actions>8192:
             cache.clear()
             cached_actions=0
-        active=later
+        active=later if _prefix is None else later+waiting
     if active: raise CapExceeded(observations,active,actions,cap)
     return [Episode(o,tuple(a),w,p,'proposal' if x else 'policy')
             for o,a,w,p,x in zip(observations,actions,reward,behavior,is_prior)]
 
 
 def rescore(model,batch,oracle=None,chunk=512,*,scores=None):
-    """Rebuild all paths. Deduplicate identical states within a gradient step."""
+    """Return on-device trajectories and the number of scored states.
+
+    Sparse rescoring deduplicates equal states. Tensor traces retain visits.
+    """
+    if scores is not None and scores.trace is not None and oracle is None:
+        if scores.trace.runner.model is not model:
+            raise ValueError('Tensor trace belongs to a different policy')
+        return scores.trace.rescore(batch,chunk)
     table={}
     shape=(len(batch),max(p.size for p in batch))
     idx=np.zeros(shape,np.int64)

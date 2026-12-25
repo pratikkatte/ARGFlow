@@ -30,6 +30,7 @@ from environment import read_data
 from training import load_policy, read_checkpoint, network
 from training.engine import configure
 from training.paths import rollout, rescore, CapExceeded
+from training.tensor_rollout import make_runner
 
 OUT, PLAN = evaluation_plan()
 PATHS = PLAN['paths']
@@ -113,6 +114,7 @@ def protocol(seed, arm, device=DEVICE):
                 model=d['config'], torch=str(torch.__version__), numpy=np.__version__,
                 engines=sources, training_sources=stamp, keys=[key(seed,i) for i in range(COUNT)],
                 prefixes=[DRAWS], batch=BATCH, cap=CAP, rescore_batch_stride=STRIDE,
+                rollout_backend=EVAL_SPEC['rollout_backend'],
                 top_count=math.ceil(DRAWS/100))
 
 
@@ -141,7 +143,8 @@ def menu_valid(inputs, output):
 @torch.no_grad()
 def audit_q(model, paths, info):
     """Independently rebuild states, selected actions and breakpoint bin widths."""
-    q, _, _, mask, _, _ = rescore(model, paths, chunk=64)
+    chunk = 512 if next(model.parameters()).is_cuda else 64
+    q, _, _, mask, _, _ = rescore(model, paths, chunk=chunk)
     rebuilt = (q*mask).sum(1).cpu().numpy()
     sampled = np.array([p.log_behavior for p in paths])
     np.testing.assert_allclose(rebuilt, sampled, atol=1e-5, rtol=2e-6, equal_nan=False)
@@ -185,6 +188,7 @@ def run_bank(seed, arm, rep, digest, device=DEVICE):
             raise ValueError('Checkpoint changed')
         models[model_key] = load_policy(ck, device=device)[0].requires_grad_(False)
     model = models[model_key]
+    runner = make_runner(model, [obs], BATCH, EVAL_SPEC['rollout_backend'])
     # Preserve the two NumPy streams for breakpoint links and times. CUDA
     # rollout uses Torch for actions, so reseed it per bank after model load.
     links, times = np.random.SeedSequence(key(seed, rep)).spawn(2)
@@ -217,8 +221,11 @@ def run_bank(seed, arm, rep, digest, device=DEVICE):
                 hook = model.register_forward_hook(menu_hook)
                 t = time.perf_counter()
                 try:
-                    paths = rollout(model, [obs]*BATCH, path_rng, CAP, 'unit')
-                    if not menu_checks or not torch.stack(menu_checks).all().item():
+                    paths = rollout(model, [obs]*BATCH, path_rng, CAP, 'unit', runner=runner)
+                    if runner is not None:
+                        # The CUDA graph validates every legal slot before sampling.
+                        info['menu_rows'] += runner.menu_rows
+                    if (runner is None and not menu_checks) or (menu_checks and not torch.stack(menu_checks).all().item()):
                         raise ArithmeticError('Invalid neural support')
                     events = [p.timed(time_rng) for p in paths]
                 finally:

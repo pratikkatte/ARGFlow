@@ -13,6 +13,7 @@ from gfn.objectives import objective
 from training import network,read_checkpoint
 from training.paths import rollout,rescore,CapExceeded,RolloutScores
 from training.replay import Replay
+from training.tensor_rollout import make_runner
 
 
 def probe_gradients(sub,tb,params):
@@ -96,6 +97,7 @@ def train(options,resume=None,stop=None):
     obs_map={o.name:o for o in observations}
     dataset=[o.to_dict() for o in observations]
     model=network(cfg).to(device)
+    runner=make_runner(model, observations, cfg['batch'], cfg['rollout_backend'], cfg['explore'])
     parameters={'encoder':[],'policy':[],'flow':[]}
     for name,p in model.named_parameters():
         group='encoder' if name.startswith('encoder.') else 'flow' if name.startswith('flow') else 'policy'
@@ -170,7 +172,7 @@ def train(options,resume=None,stop=None):
                 scores = RolloutScores(device) if gpu else None
                 try:
                     paths = rollout(model, chosen, rng, cfg['cap'], cfg['mutation_base'], cfg['explore'],
-                                    scores=scores)
+                                    scores=scores, runner=runner)
                 except CapExceeded as exc:
                     (out / 'failure.json').write_text(json.dumps(dict(step=it, **exc.details)))
                     raise

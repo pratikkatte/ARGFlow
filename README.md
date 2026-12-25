@@ -47,13 +47,25 @@ See [config.yaml](config.yaml) for model width, depth, feature switches, learnin
 
 ### CUDA execution and memory
 
-At each trajectory depth, the CPU packs the active states and a compact list of eligible candidates. One pinned transfer sends the feature batch to CUDA. The GPU expands breakpoint bins, scores the menu and draws an independent action for each active policy path. The sampled columns and log probabilities return together so the CPU can select exact links and update the sparse lineages.
+Set `training.rollout_backend` and `evaluation.rollout_backend` independently. Both default to `auto`. CPU runs use the sparse Python environment.
 
-CUDA training keeps the gradients connected to the scores from the current rollout. It reconstructs the paths to check action indices and rewards, then gathers the selected scores directly. States without saved scores use the usual rescoring path with `training.chunk` states per call. The replay buffer and saved checkpoints contain no computation graphs.
+| Backend | CUDA behavior |
+|---|---|
+| `auto` | Use the tensor backend for supported batches of at least 32 paths. Other batches use the sparse backend. |
+| `tensor` | Request tensor rollout even for small CUDA batches. Unsupported settings raise an error. |
+| `sparse` | Use the original Python state transitions with the CUDA policy. |
 
-Before each depth, training checks the memory PyTorch has allocated on the device. Once it reaches 1 GiB or one eighth of device memory, whichever is smaller, that depth uses ordinary sampling and chunked rescoring. This is a soft threshold. One large forward pass, backward computation and other allocations can take peak usage above it. CPU training and independent inference audits always rescore from the recorded paths.
+Tensor rollout supports one observation, up to 16 haplotypes, 64 sites, region length through 2³¹, batch size through 512 and no base exploration. Replay works with both backends. Tensor rollout keeps ordered genomic intervals, descendant sets, mutation masks and action probabilities on CUDA. It replays a CUDA graph for each step and checks completion every eight steps. The GPU also checks normalization and support. The CPU receives the recorded jumps together after the rollout.
 
-Training source hashes change when the rollout or policy code changes. If the output directory already contains an earlier fit, use a new run name, for example `ARGFLOW_RUN=gpu-v1 python fit.py`. Use the same run name for subsequent training and evaluation commands.
+Each path initially has room for 16 intervals per lineage and the larger of 14 lineages or the sample size plus four. If a jump exceeds that space, the sampler retains the exact jump and finishes from the recorded path prefixes in the sparse environment. The decision cap still applies to the complete path.
+
+For training, the tensor backend saves pre-action states, reconstructs selected log probabilities from exact jumps and computes gradients in batches of up to `training.chunk` visited states. The supplied config uses 1,024. Reduce this setting if the gradient pass uses too much memory. A 256 MiB budget limits state snapshots. Beyond that budget the trainer rescores from the recorded actions. Above the smaller of 4 GiB or one third of device memory in live PyTorch allocations, later tensor chunks use activation checkpointing. These thresholds do not bound the peak allocation of an individual forward or backward pass.
+
+Sparse CUDA training retains differentiable rollout scores until PyTorch allocations reach the smaller of 1 GiB or one eighth of device memory. It rescores other states in chunks. Independent evaluation audits always rebuild paths using the sparse environment.
+
+Changing backends changes the random draw order. Tensor rollout draws breakpoint links on a separate CUDA stream of random numbers seeded from the NumPy link generator. Inference still samples waiting times separately. Preserve the backend and batch size to repeat a run.
+
+The training manifest includes the tensor environment, feature builder, policy and rollout code. Use a fresh run name for a fit after updating these sources, for example `ARGFLOW_RUN=gpu-v2 python fit.py`. Use the same name for evaluation. Keep the original checkout and configuration when resuming an earlier fit.
 
 ## Checkpoints and results
 
@@ -111,7 +123,7 @@ python3 -B -u evaluate_all.py
 python3 -B -u analyze.py
 ```
 
-One CUDA worker runs the policy, samples actions and rescores proposal probabilities. State transitions, conditional waiting times, likelihood checks, tree reconstruction and final statistics run on CPU. Each bank has separate random streams for actions, links and waiting times. Resuming after a completed bank preserves the other banks' seeds. CPU and CUDA samples differ. For CPU inference, run `python3 -B -u evaluate_all.py --device cpu --workers 2`, followed by the same analysis command. Requesting CUDA without a visible GPU fails explicitly.
+One CUDA worker runs the policy, samples actions and rescores proposal probabilities. Tensor rollout also performs state transitions on CUDA. Conditional waiting times, independent likelihood checks, tree reconstruction and final statistics run on CPU. Each bank has separate random streams for actions, links and waiting times. Resuming after a completed bank preserves the other banks' seeds. CPU and CUDA samples differ. For CPU inference, run `python3 -B -u evaluate_all.py --device cpu --workers 2`, followed by the same analysis command. Requesting CUDA without a visible GPU fails explicitly.
 
 Evaluation checks every seed in the YAML. Completed fits from the previous ICML release can be evaluated with new evaluation settings. Keep their training settings, code, input data and complete training directory. When changing inference settings or devices, archive existing evaluation outputs first, including the configured evaluation directory and summary CSVs. The sampler refuses to mix protocols in one directory.
 
