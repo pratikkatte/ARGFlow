@@ -87,6 +87,9 @@ def test_standalone_fit_and_resume(config, tmp_path):
     metrics = [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()]
     assert metrics == saved["history"]
     assert [row["step"] for row in metrics] == [1, 3]
+    for row in metrics:
+        groups = [row["grad_" + name] for name in ("encoder", "policy", "flow")]
+        assert row["grad"] == pytest.approx(math.hypot(*groups))
 
     before = checkpoint.read_bytes()
     data = Path(config["observation"])

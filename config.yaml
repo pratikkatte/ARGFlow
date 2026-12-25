@@ -37,7 +37,8 @@ training:
   flow_lr: 0.002
   decay_steps: null             # null uses steps for the cosine schedule
   min_lr_ratio: 0.1             # Fraction of the initial rates at the end of decay
-  clip: 10.0
+  clip_mode: independent        # independent (encoder, policy, flow) or global
+  clip: 10.0                    # L2 limit per group or across all parameters
 
   batch: 128                      # Paths per microbatch, including replay
   accum: 1                      # Microbatches per optimizer update

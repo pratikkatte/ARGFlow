@@ -65,7 +65,7 @@ def test_config_rejects_mistakes(tmp_path):
     settings = dict(training_settings(sample.SEEDS[0]), batch=8, replay=2, capacity=256, explore=0)
     for setting in [dict(rollout_backend="unknown"), dict(lam=1.1), dict(replay_top_fraction=.001), dict(replay=8),
                     dict(objective="invalid"), dict(explore=7), dict(tb_weight=.01),
-                    dict(flow="invalid"), dict(accum=0), dict(decay_steps=0),
+                    dict(flow="invalid"), dict(clip_mode="invalid"), dict(accum=0), dict(decay_steps=0),
                     dict(min_lr_ratio=1.1), dict(objective="VI", replay=1)]:
         with pytest.raises(ValueError):
             configure(dict(settings, **setting))
@@ -128,12 +128,14 @@ def test_frozen_inputs(panel, other, reference, tmp_path):
 
 def test_named_evaluation_uses_trained_panel(tmp_path, monkeypatch):
     cfg = load_config()
+    cfg["training"]["clip_mode"] = "independent"
     cfg.update(output_dir=str(tmp_path), seeds=[11, 12], variant="default",
                observation="data/S5/test.jsonl", run="experiment")
     monkeypatch.setattr("configuration.load_config", lambda: cfg)
     for seed in cfg["seeds"]:
         saved = training_settings(seed, config=cfg)
         saved.update(data="data/S4/test.jsonl", steps=777)
+        del saved["clip_mode"]  # Older checkpoints always used global clipping.
         fit = Path(saved["out"])
         fit.mkdir(parents=True)
         (fit / "sources.json").write_text("{}")
@@ -144,6 +146,7 @@ def test_named_evaluation_uses_trained_panel(tmp_path, monkeypatch):
     assert plan["observation"] == "data/S4/test.jsonl"
     assert plan["truth"] == "data/S4/truth/test.jsonl"
     assert plan["updates"] == 777
+    assert plan["arms"]["default"]["clip_mode"] == "global"
     assert plan["evaluation"] == cfg["evaluation"]
     assert cfg["observation"] == "data/S5/test.jsonl"
 

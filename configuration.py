@@ -13,7 +13,7 @@ CONFIG = ROOT / "config.yaml"
 # Defaults for options absent from older YAML files and checkpoints.
 ROLLOUT_BACKENDS = ("auto", "sparse", "tensor", "compiled")
 DEFAULT_ROLLOUT_BACKEND = "auto"
-TRAINING_DEFAULTS = dict(objective="SubTB", flow="shared", accum=1, split_scale=1.,
+TRAINING_DEFAULTS = dict(objective="SubTB", flow="shared", accum=1, split_scale=1., clip_mode="global",
                          rollout_backend=DEFAULT_ROLLOUT_BACKEND,
                          decay_steps=None, min_lr_ratio=.1, snapshot_every=500, probe_every=0)
 LOG_SETTINGS = ("log_every", "probe_every")
@@ -108,6 +108,7 @@ def configure(options):
         raise ValueError("Use true or false for amp, pair_features and flow_prior")
     for key, choices in {
         "device": ("cpu", "cuda"),
+        "clip_mode": ("independent", "global"),
         "rollout_backend": ROLLOUT_BACKENDS,
         "flow": ("shared", "detached", "separate", "source"),
         "mutation_base": ("unit", "physical"),
@@ -228,7 +229,8 @@ def evaluation_plan():
 
 def normalize_checkpoint(recorded):
     """Translate historical checkpoints for comparison without rewriting their metadata."""
-    recorded = {"files": LEGACY_FILES, "rollout_backend": DEFAULT_ROLLOUT_BACKEND, **recorded}
+    recorded = {"files": LEGACY_FILES, "rollout_backend": DEFAULT_ROLLOUT_BACKEND,
+                "clip_mode": TRAINING_DEFAULTS["clip_mode"], **recorded}
     if "arm" not in recorded:
         return recorded
     old = dict(recorded)
@@ -255,6 +257,7 @@ COMPATIBLE_SOURCES = {
         "977f887c6cd314ce6783c967e7c8cb2afd9eaef8fdee943c003b2cdb9bc00e81",
     },
     "configuration.py": {
+        "cab277a6d4d86bbec678af419b93e731d0e0d17185bd663d90c66bf12e07dbd1",
         "e01d7170fedf382d304f17de204611f174210c4ebd61c632e57cf50521a49c54",
         "b0c0367d040455c18a73ba145f01aa27b85b56543f82412c8701b3ada3cc36fe",
         "5f28b458f7e620ba0c363b46e8aa25634f31e3abf650a949ed23a387a9ab39f5",
@@ -263,6 +266,7 @@ COMPATIBLE_SOURCES = {
         "014b2266553f8afa09aec5b1afa9060aa9af9e307dcf98faf2e88cea4fe3f661",
     },
     "training/engine.py": {
+        "9322d6ceb39fed172dc9a611da32df9b5a772bbe9870a62d03b28f98bab3ff7b",
         "b4148ab4f4be7be1f7608d2871e4ce40bae830e33725acd4a5c6333d9e507d88",
         "528f4cee19e55bf80a4986280f606a4037ad119fc783a14f4b79c36522e9fca7",
         "820a8d0e627bd1f5a7c820cbffa25220d31b8099f6296f54b647e721ee6567ee",

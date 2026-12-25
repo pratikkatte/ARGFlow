@@ -16,6 +16,29 @@ from training.replay import Replay
 from training.tensor_rollout import make_runner
 
 
+@torch.no_grad()
+def clip_gradients(model, groups, mode, limit, *, measure_groups=True):
+    """Clip accumulated gradients and return the pre-clip total and group L2 norms."""
+    if mode not in ('independent', 'global'):
+        raise ValueError(f'Unknown clipping mode: {mode}')
+    norms = {}
+    if mode == 'independent' or measure_groups:
+        for name, params in groups.items():
+            active = [p for p in params if p.grad is not None]
+            if not active:
+                # Unused heads (e.g. flow for VI) have no gradient on this update.
+                norms[name] = next(model.parameters()).new_zeros(())
+            elif mode == 'independent':
+                norms[name] = torch.nn.utils.clip_grad_norm_(active, limit, error_if_nonfinite=True)
+            else:
+                norms[name] = torch.linalg.vector_norm(torch.stack([p.grad.norm() for p in active]))
+    if mode == 'global':
+        total = torch.nn.utils.clip_grad_norm_(model.parameters(), limit, error_if_nonfinite=True)
+    else:
+        total = torch.linalg.vector_norm(torch.stack(list(norms.values())))
+    return total, norms
+
+
 def probe_gradients(sub,tb,params):
     # autograd.grad leaves accumulated parameter gradients untouched.
     flat=[p for group in params.values() for p in group]
@@ -198,7 +221,9 @@ def train(options,resume=None,stop=None):
                 losses.append(loss.detach())
                 (loss / cfg['accum']).backward()
 
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg['clip'], error_if_nonfinite=True)
+            report = interval and (it % interval == 0 or it == end)
+            norm, raw = clip_gradients(model, parameters, cfg['clip_mode'], cfg['clip'],
+                                       measure_groups=report or probe)
             mean_loss = torch.stack(losses).mean().item()
             if not math.isfinite(mean_loss):
                 raise FloatingPointError('Invalid loss')
@@ -209,10 +234,10 @@ def train(options,resume=None,stop=None):
                 replay.add(fresh, rng)
             elapsed += time.perf_counter() - start
 
-            report = interval and (it % interval == 0 or it == end)
             if report or probe:
                 row = dict(step=it, loss=mean_loss, lr=lr, grad=norm.item(), seconds=elapsed,
                            fresh=len(fresh), replayed=replayed)
+                row.update({'grad_'+name: value.item() for name, value in raw.items()})
                 if gpu:
                     row['memory_mb'] = torch.cuda.max_memory_allocated() / 2**20
                 if probe:

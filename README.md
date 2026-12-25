@@ -37,6 +37,7 @@ The default file is beside `fit.py`. A relative `--config` path starts in the di
 | `training.objective` | Choose `SubTB`, `Hybrid`, `DB`, `TB` or `VI`. Use `Hybrid` to add `tb_weight` times TB to SubTB. VI needs `replay: 0` and `explore: 0`. |
 | `training.flow` | Use a shared encoder, detach its flow input, train a separate flow encoder, or predict flow only at the source with `shared`, `detached`, `separate` or `source`. |
 | `training.batch`, `accum` | Each update averages gradients over `accum` microbatches of `batch` paths each. The replay and exploration counts apply to each microbatch. |
+| `training.clip_mode`, `clip` | The supplied config uses `independent` with an L2 limit of 10 for each of the encoder, policy and flow parameter groups. Set `clip_mode: global` to apply one limit across the model. |
 | `training.replay_mode` | `high_weight` and `uniform_fifo` start when the buffer fills and sample without replacement. Other supported modes are `reservoir`, `length`, `count`, `reward`, `diverse` and `legacy`. |
 | `training.explore` | Number of fresh paths drawn from the base proposal. Exploration plus replay must fit in a batch, with at least one fresh path. |
 | `training.decay_steps`, `min_lr_ratio` | Cosine decay runs for `steps` updates when `decay_steps` is null. Rates stay at their configured floor after decay. Set `min_lr_ratio: 1.0` for constant rates. |
@@ -44,6 +45,10 @@ The default file is beside `fit.py`. A relative `--config` path starts in the di
 | `training.probe_every` | Optional comparison of SubTB and TB gradients every N updates. Positive values add diagnostic rows to the metrics file. The default is zero. |
 
 See [config.yaml](config.yaml) for model width, depth, feature switches, learning rates, replay ranking, and logging. Training accepts other observation files and runs without the optional `evaluation` section or simulated truth.
+
+Clipping runs after gradient accumulation and before Adam. Independent mode applies no additional global cap. The shared encoder is clipped once using the combined gradient from both heads. If the flow has its own encoder, it belongs to the flow group. Older YAML files and checkpoints without `clip_mode` retain global clipping. Changing the mode or limit requires a new fit.
+
+Training metrics report the pre-clipping L2 norms in `grad` (whole model), `grad_encoder`, `grad_policy` and `grad_flow`. In independent mode compare each group norm to `clip`. In global mode compare `grad` to `clip`. Set `log_every: 1` to count clipping across every update.
 
 ### CUDA execution and memory
 

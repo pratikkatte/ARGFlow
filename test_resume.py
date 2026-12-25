@@ -53,6 +53,7 @@ def initial_run(tmp_path_factory):
     cfg = yaml.safe_load((work / "config.yaml").read_text())
     cfg.update(observation="data/S4/test.jsonl", output_dir="outputs", run=None)
     cfg["training"].update(batch=8, explore=0, replay=2, capacity=256)
+    cfg["training"].pop("clip_mode", None)  # Reproduce the legacy global setting.
     cfg["paths"] = LEGACY_FILES.copy()
     (work / "config.yaml").write_text(yaml.safe_dump(cfg))
     launch(work, 1)
@@ -85,6 +86,7 @@ def test_evaluation_change_resumes_legacy_fit(initial_run, tmp_path, release, in
     previous = read_checkpoint(root / "latest.pt")
     # Recreate the original checkpoint schema, including the fixed engine fields.
     old = previous["config"]
+    assert old.pop("clip_mode") == "global"
     for key in ("min_lr_ratio", "snapshot_every", "probe_every", "files"):
         del old[key]
     old.update(arm="G2", hybrid_flow="shared", curriculum=0, wandb=False,
@@ -100,9 +102,10 @@ def test_evaluation_change_resumes_legacy_fit(initial_run, tmp_path, release, in
     assert json.loads(inputs.read_text()) == json.loads(stamp.read_text()) == sources
 
 
-def test_changed_training_batch_keeps_original_files(initial_run, tmp_path):
+@pytest.mark.parametrize("key,value", [("batch", 128), ("clip_mode", "independent")])
+def test_changed_training_settings_keep_original_files(initial_run, tmp_path, key, value):
     work = shutil.copytree(initial_run, tmp_path / "run")
-    update(work, "training", batch=128)
+    update(work, "training", **{key: value})
 
     def snapshot():
         return {p: p.read_bytes() for p in model_dir(work).parent.rglob("*") if p.is_file()}
@@ -110,7 +113,7 @@ def test_changed_training_batch_keeps_original_files(initial_run, tmp_path):
     before = snapshot()
     message = launch(work, 2, expect_success=False)
     # Avoid a false positive from the pytest temporary directory name.
-    assert "batch" in message.replace(str(work), "").lower()
+    assert key in message.replace(str(work), "").lower()
     assert snapshot() == before
 
 
