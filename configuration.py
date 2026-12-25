@@ -1,107 +1,269 @@
-"""Load the shared ICML training and evaluation settings from config.yaml."""
+"""Read and validate ARGFlow launch settings without importing PyTorch."""
 import hashlib
 import math
 import os
 from pathlib import Path
 import re
-
-import yaml
+import site
+import sys
 
 ROOT = Path(__file__).resolve().parent
-OUT = ROOT / "results"
-RUN = os.environ.get("ARGFLOW_RUN")
-if RUN:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", RUN):
-        raise ValueError("ARGFLOW_RUN must be a single run name, e.g. batch128")
-    OUT = OUT / "runs" / RUN
-TRAIN_DIR = OUT.relative_to(ROOT) / "train"
 CONFIG = ROOT / "config.yaml"
-VARIANT = "B"  # E5.4 identifier retained in checkpoints and output paths.
+
+# Defaults for options absent from older YAML files and checkpoints.
+TRAINING_DEFAULTS = dict(objective="SubTB", flow="shared", accum=1, split_scale=1.,
+                         decay_steps=None, min_lr_ratio=.1, snapshot_every=500, probe_every=0)
+LOG_SETTINGS = ("log_every", "probe_every")
+TRAINING_KEYS = ("device threads steps width depth pair_features flow_prior mutation_base amp "
+                 "lam tb_weight lr flow_lr clip batch explore replay_mode capacity replay "
+                 "replay_top_fraction chunk cap save_every log_every")
+LEGACY_FILES = dict(latest="latest.pt", snapshot="step{step:06d}.pt", history="train.jsonl")
+LEGACY_PATHS = dict(runs="runs", train="train", eval="eval", fit="{seed}/{variant}", **LEGACY_FILES)
 
 
-def _keys(mapping, names, section):
-    expected = set(names.split())
-    if not isinstance(mapping, dict) or set(mapping) != expected:
-        actual = set(mapping) if isinstance(mapping, dict) else set()
-        raise ValueError(f"Check {section} keys. Missing {expected - actual}, unexpected {actual - expected}")
+def prefer_conda_packages():
+    """Keep a user-site Torch from shadowing the interpreter's Conda build."""
+    user = site.getusersitepackages()
+    if user not in sys.path or not (Path(sys.prefix) / "conda-meta").is_dir():
+        return
+    index = sys.path.index(user)
+    for directory in site.getsitepackages([sys.prefix]):
+        if directory in sys.path[index + 1:] and (Path(directory) / "torch/__init__.py").is_file():
+            # Preserve user-only packages and the priority of project imports.
+            sys.path.remove(directory)
+            sys.path.insert(index, directory)
+            break
 
 
-def _positive_counts(mapping, keys):
+def _keys(mapping, names, section, optional=()):
+    required = set(names.split())
+    actual = set(mapping) if isinstance(mapping, dict) else set()
+    missing, unexpected = required - actual, actual - required - set(optional)
+    if missing or unexpected:
+        raise ValueError(f"Check {section} keys. Missing {missing}, unexpected {unexpected}")
+
+
+def _counts(mapping, keys, minimum=1):
     for key in keys.split():
-        if type(mapping[key]) is not int or mapping[key] < 1:
-            raise ValueError(f"{key} must be a positive integer")
+        if type(mapping[key]) is not int or mapping[key] < minimum:
+            raise ValueError(f"{key} must be an integer >= {minimum}")
+
+
+def _name(value, field):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
+        raise ValueError(f"{field} must be a single directory name, e.g. batch128")
+    return value
+
+
+def fit_directory(base, paths, seed, variant):
+    """Use the same per-fit layout for checkpoints, sampling and analysis."""
+    return Path(base) / paths["fit"].format(seed=seed, variant=variant)
+
+
+def _paths(cfg):
+    paths = cfg.get("paths", {})
+    if not isinstance(paths, dict) or paths.keys() - LEGACY_PATHS.keys():
+        raise ValueError(f"Expected paths with keys from {', '.join(LEGACY_PATHS)}")
+    paths = {**LEGACY_PATHS, **paths}
+    for key, value in paths.items():
+        if not isinstance(value, str) or not value.strip() or Path(value).is_absolute() or ".." in Path(value).parts:
+            raise ValueError(f"paths.{key} must be a relative path under output_dir")
+    template = paths["fit"]
+    remainder = template.replace("{seed}", "").replace("{variant}", "")
+    if "{" in remainder or "}" in remainder or Path(template) == Path("."):
+        raise ValueError("paths.fit must name a folder and can use {seed} and {variant}")
+    if len(cfg["seeds"]) > 1 and "{seed}" not in template:
+        raise ValueError("paths.fit must include {seed} to separate multiple seeds")
+    if Path(paths["train"]) == Path(paths["eval"]):
+        raise ValueError("Use separate training and evaluation directories")
+    # Keep all checkpoint files inside their locked fit directory. Only the
+    # snapshot filename varies by update, with optional zero padding.
+    snapshot = paths["snapshot"]
+    if not re.fullmatch(r"[^/{}]*\{step(?::0?[1-9][0-9]?d)?\}[^/{}]*", snapshot):
+        raise ValueError("paths.snapshot needs a single {step} or {step:06d} placeholder")
+    prefix, suffix = re.split(r"\{step[^}]*\}", snapshot)
+    snapshot_pattern = re.escape(prefix) + "[0-9]+" + re.escape(suffix)
+    for key in ("latest", "history"):
+        name = _name(paths[key], f"paths.{key}")
+        if name in ("config.json", "sources.json", "failure.json") or re.fullmatch(snapshot_pattern, name):
+            raise ValueError(f"paths.{key} conflicts with another training file")
+    if paths["latest"] == paths["history"]:
+        raise ValueError("Choose distinct filenames for paths.latest and paths.history")
+    return paths
+
+
+def configure(options):
+    """Return the effective training settings used by launch, resume and sampling."""
+    cfg = {**TRAINING_DEFAULTS, **options}
+    if cfg["decay_steps"] is None:
+        cfg["decay_steps"] = cfg["steps"]
+    _counts(cfg, "threads steps decay_steps width depth batch accum chunk cap save_every")
+    _counts(cfg, "capacity replay explore snapshot_every log_every probe_every", minimum=0)
+    if cfg["width"] < 2:
+        raise ValueError("width must be at least two")
+    if any(type(cfg[k]) is not bool for k in ("amp", "pair_features", "flow_prior")):
+        raise ValueError("Use true or false for amp, pair_features and flow_prior")
+    for key, choices in {
+        "device": ("cpu", "cuda"),
+        "flow": ("shared", "detached", "separate", "source"),
+        "mutation_base": ("unit", "physical"),
+        "objective": ("SubTB", "Hybrid", "DB", "TB", "VI"),
+        "replay_mode": ("high_weight", "uniform_fifo", "reservoir", "length", "count",
+                        "reward", "diverse", "legacy"),
+    }.items():
+        if cfg[key] not in choices:
+            raise ValueError(f"{key} must be one of {', '.join(choices)}")
+    for key in ("lr", "flow_lr", "clip", "split_scale", "min_lr_ratio", "lam",
+                "tb_weight", "replay_top_fraction"):
+        if type(cfg[key]) not in (float, int) or not math.isfinite(cfg[key]):
+            raise ValueError(f"{key} must be a finite number")
+    if min(cfg[k] for k in ("lr", "flow_lr", "clip", "split_scale")) <= 0:
+        raise ValueError("Learning rates, clip and split_scale must be positive")
+    if not 0 <= cfg["lam"] <= 1 or not 0 <= cfg["min_lr_ratio"] <= 1:
+        raise ValueError("lam and min_lr_ratio must be in [0, 1]")
+    if cfg["tb_weight"] < 0 or (cfg["tb_weight"] and cfg["objective"] != "Hybrid"):
+        raise ValueError("Use objective: Hybrid for a nonnegative additional tb_weight")
+    if cfg["objective"] == "VI" and (cfg["explore"] or cfg["replay"]):
+        raise ValueError("VI requires on-policy paths. Set explore and replay to 0")
+    if not 0 < cfg["replay_top_fraction"] <= 1:
+        raise ValueError("replay_top_fraction must be in (0, 1]")
+    if cfg["replay"] >= cfg["batch"] or cfg["explore"] + cfg["replay"] > cfg["batch"]:
+        raise ValueError("Replay must leave a fresh path and room for explore within batch")
+    eligible = cfg["capacity"]
+    if cfg["replay_mode"] == "high_weight":
+        eligible = math.ceil(cfg["replay_top_fraction"] * eligible)
+    if cfg["replay"] and (not eligible or
+            (cfg["replay_mode"] in ("high_weight", "uniform_fifo") and cfg["replay"] > eligible)):
+        raise ValueError("Not enough eligible paths for replay. Check capacity and replay_top_fraction")
+    return cfg
 
 
 def load_config(path=CONFIG):
-    cfg = yaml.safe_load(path.read_text())
-    _keys(cfg, "observation seeds training evaluation", "config")
-    if cfg["observation"] != "data/S4/test.jsonl":
-        raise ValueError("This benchmark expects the S4 observation")
+    return parse_config(Path(path).read_bytes())
+
+
+def parse_config(source):
+    """Load a fit independently of the optional benchmark evaluation section."""
+    import yaml
+
+    try:
+        cfg = yaml.safe_load(source)
+    except yaml.YAMLError as exc:
+        raise ValueError(str(exc)) from exc
+    if isinstance(cfg, dict) and "seed" in cfg:
+        if "seeds" in cfg:
+            raise ValueError("Specify either seed or seeds")
+        cfg["seeds"] = [cfg.pop("seed")]
+    _keys(cfg, "observation seeds training", "config",
+          ("output_dir", "paths", "run", "variant", "all_seeds", "evaluation"))
+    cfg.setdefault("output_dir", "results")
+    cfg.setdefault("variant", "B")
+    cfg.setdefault("all_seeds", False)
+    for key in ("observation", "output_dir"):
+        if not isinstance(cfg[key], str) or not cfg[key].strip():
+            raise ValueError(f"{key} must be a nonempty path")
+        cfg[key] = str(Path(cfg[key]).expanduser())
+    _name(cfg["variant"], "variant")
+    cfg["run"] = os.environ.get("ARGFLOW_RUN") or cfg.get("run")
+    if cfg["run"] is not None:
+        _name(cfg["run"], "run")
     seeds = cfg["seeds"]
     if (not isinstance(seeds, list) or not seeds
             or any(type(s) is not int or not 0 <= s < 2**63 for s in seeds)
             or len(set(seeds)) != len(seeds)):
         raise ValueError("Use distinct nonnegative integer seeds")
-    tr, ev = cfg["training"], cfg["evaluation"]
-    _keys(tr, "device threads steps width depth pair_features flow_prior mutation_base amp "
-          "arm lam tb_weight lr flow_lr clip batch explore replay_mode capacity replay "
-          "replay_top_fraction chunk cap save_every log_every", "training")
-    _keys(ev, "device master key_step banks draws batch cap paired_keys", "evaluation")
-    _positive_counts(tr, "threads steps width depth batch capacity chunk cap save_every log_every")
-    _positive_counts(ev, "master key_step banks draws batch cap")
-    for name in ("training", "evaluation"):
-        if cfg[name]["device"] not in ("cpu", "cuda"):
-            raise ValueError(f"{name} device must be cpu or cuda")
-    if any(type(tr[k]) is not bool for k in ("amp", "pair_features", "flow_prior")):
-        raise ValueError("Use true or false for amp, pair_features and flow_prior")
-    for k in ("lr", "flow_lr", "clip", "lam", "tb_weight", "replay_top_fraction"):
-        if type(tr[k]) not in (float, int) or not math.isfinite(tr[k]):
-            raise ValueError(f"{k} must be a finite number")
-    if min(tr["lr"], tr["flow_lr"], tr["clip"]) <= 0:
-        raise ValueError("Learning rates and clip must be positive")
-    if any(type(tr[k]) is not int or tr[k] < 0 for k in ("replay", "explore")):
-        raise ValueError("Replay and exploration counts must be nonnegative integers")
-    if ev["paired_keys"] is not True or ev["banks"] < 2 or ev["draws"] < 32 or ev["draws"] % ev["batch"]:
-        raise ValueError("Use paired keys, at least two banks and at least 32 draws in full batches")
+    if type(cfg["all_seeds"]) is not bool:
+        raise ValueError("all_seeds must be true or false")
+    cfg["paths"] = _paths(cfg)
+    tr = cfg["training"]
+    # Older files used an experiment code for the default shared SubTB model.
+    if isinstance(tr, dict) and tr.get("arm") == "G2":
+        del tr["arm"]
+    _keys(tr, TRAINING_KEYS, "training", TRAINING_DEFAULTS)
+    cfg["training"] = configure(tr)
     return cfg
 
 
-CONFIGURED = load_config()
-PLAN = dict(seeds=CONFIGURED["seeds"], observation=CONFIGURED["observation"],
-            updates=CONFIGURED["training"]["steps"], arms={VARIANT: CONFIGURED["training"]},
-            stages={"final": "End of cosine schedule"}, evaluation=CONFIGURED["evaluation"])
+def output_directory(cfg):
+    out = Path(cfg["output_dir"])
+    return out / cfg["paths"]["runs"] / cfg["run"] if cfg["run"] else out
 
 
-def training_settings(seed, device=None, out=None):
-    """Construct the same effective settings for a fresh fit and for evaluation."""
-    if seed not in PLAN["seeds"]:
-        raise ValueError(f"Seed {seed} is not listed in config.yaml")
-    settings = CONFIGURED["training"].copy()
-    if device is not None:
-        settings["device"] = device
-    return dict(settings, seed=seed, data=PLAN["observation"], variant=VARIANT,
-                out=str(out or TRAIN_DIR / str(seed) / VARIANT),
-                decay_steps=settings["steps"], hybrid_flow="shared")
+def training_settings(seed, device=None, out=None, *, config=None, train_dir=None):
+    """Build a fit for a single seed without mutating the loaded YAML."""
+    cfg = load_config() if config is None else config
+    if seed not in cfg["seeds"]:
+        raise ValueError(f"Seed {seed} is not in the configured seeds")
+    variant, paths = cfg["variant"], cfg["paths"]
+    if out is None:
+        base = train_dir if train_dir is not None else output_directory(cfg) / paths["train"]
+        out = fit_directory(base, paths, seed, variant)
+    return dict(cfg["training"], seed=seed, data=cfg["observation"], variant=variant,
+                files={k: paths[k] for k in LEGACY_FILES},
+                out=str(out), device=device or cfg["training"]["device"])
 
 
-# These two ICML releases used identical training code. Only the launcher
-# and config loader may differ when the resolved training settings match.
+def evaluation_plan():
+    """Validate the additional requirements of the paired S4 evaluation only."""
+    cfg = load_config()
+    ev = cfg.get("evaluation")
+    _keys(ev, "device master key_step banks draws batch cap paired_keys", "evaluation")
+    _counts(ev, "master key_step banks draws batch cap")
+    if ev["device"] not in ("cpu", "cuda"):
+        raise ValueError("evaluation device must be cpu or cuda")
+    if ev["paired_keys"] is not True or ev["banks"] < 2 or ev["draws"] < 32 or ev["draws"] % ev["batch"]:
+        raise ValueError("Use paired keys, at least two banks and at least 32 draws in full batches")
+    return ROOT / output_directory(cfg), dict(
+        seeds=cfg["seeds"], paths=cfg["paths"], observation=cfg["observation"], updates=cfg["training"]["steps"],
+        arms={cfg["variant"]: cfg["training"]}, stages={"final": "End of training"}, evaluation=ev)
+
+
+def normalize_checkpoint(recorded):
+    """Translate historical checkpoints for comparison without rewriting their metadata."""
+    recorded = {"files": LEGACY_FILES, **recorded}
+    if "arm" not in recorded:
+        return recorded
+    old = dict(recorded)
+    for key, value in dict(arm="G2", hybrid_flow="shared", flow_penalty=0.,
+                           policy_penalty=0., curriculum=0, wandb=False).items():
+        if old.pop(key, None) != value:
+            raise ValueError(f"Unsupported legacy checkpoint setting {key}")
+    return {**TRAINING_DEFAULTS, **old}
+
+
+def training_identity(settings):
+    """Logging frequency can change without invalidating a fit."""
+    return {k: v for k, v in normalize_checkpoint(settings).items() if k not in LOG_SETTINGS}
+
+
+# Earlier launchers and the original fixed-settings engine are compatible
+# after comparing the effective settings and validating the remaining sources.
 COMPATIBLE_SOURCES = {
-    "fit.py": {"45f4e1bc149536bc19cbe1949662b335ece035935b706fc90c086d435dd27234"},
+    "fit.py": {
+        "35a0348572b11936e1dbe24bfc5a3086a27d442113f75930a91806a8a0c60389",
+        "bf72ed539f66ae4c5317e285f7b187be8e3e1bed4e88d1f65322b004659de487",
+        "6080fa8647200faa7252799f1bd617ea5675cf9b0933910fca903aaf5a9ce8f7",
+        "45f4e1bc149536bc19cbe1949662b335ece035935b706fc90c086d435dd27234",
+        "977f887c6cd314ce6783c967e7c8cb2afd9eaef8fdee943c003b2cdb9bc00e81",
+    },
     "configuration.py": {
-        "e09b4ff2fe8c10234bf7204820092ff508b54a0aa95c15c265006be790716b9a",  # c9306cc
-        "26274140461a0b28500138a17ee9a1a455fe57df7915d88e74cca51f6782f158",  # 7990f80
+        "e01d7170fedf382d304f17de204611f174210c4ebd61c632e57cf50521a49c54",
+        "b0c0367d040455c18a73ba145f01aa27b85b56543f82412c8701b3ada3cc36fe",
+        "5f28b458f7e620ba0c363b46e8aa25634f31e3abf650a949ed23a387a9ab39f5",
+        "e09b4ff2fe8c10234bf7204820092ff508b54a0aa95c15c265006be790716b9a",
+        "26274140461a0b28500138a17ee9a1a455fe57df7915d88e74cca51f6782f158",
+        "014b2266553f8afa09aec5b1afa9060aa9af9e307dcf98faf2e88cea4fe3f661",
+    },
+    "training/engine.py": {
+        "b4148ab4f4be7be1f7608d2871e4ce40bae830e33725acd4a5c6333d9e507d88",
+        "528f4cee19e55bf80a4986280f606a4037ad119fc783a14f4b79c36522e9fca7",
+        "820a8d0e627bd1f5a7c820cbffa25220d31b8099f6296f54b647e721ee6567ee",
     },
 }
 
 
 def check_training_sources(stamp):
-    """Check training code and data for both resumed and completed fits.
-
-    The YAML includes inference settings. The launcher and sampler validate
-    the resolved training settings against the checkpoint and config.json.
-    The sampler records the current YAML hash separately for evaluation.
-    """
+    """Check code and observations. Resolved settings are checked separately."""
     if not stamp or "config.yaml" not in stamp:
         raise ValueError("Missing training source hashes")
     for name, digest in stamp.items():

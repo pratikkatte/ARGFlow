@@ -3,11 +3,11 @@ import json
 import math
 import time
 import random
-import resource
-import sys
+from contextlib import nullcontext
 from pathlib import Path
 import numpy as np
 import torch
+from configuration import LOG_SETTINGS, configure, normalize_checkpoint
 from environment import read_data
 from gfn.objectives import objective
 from training import network,read_checkpoint
@@ -15,55 +15,58 @@ from training.paths import rollout,rescore,CapExceeded
 from training.replay import Replay
 
 
-def configure(options):
-    """Resolve the ICML shared-encoder SubTB run and check replay support."""
-    cfg = dict(options, objective="SubTB", flow="shared", flow_penalty=0.,
-               policy_penalty=0., accum=1, curriculum=0, wandb=False, split_scale=1.)
-    if cfg["arm"] != "G2" or cfg["tb_weight"] != 0 or cfg["hybrid_flow"] != "shared":
-        raise ValueError("Use G2 with a shared encoder and no additional TB term")
-    if not 0 <= cfg["lam"] <= 1 or cfg["steps"] != cfg["decay_steps"]:
-        raise ValueError("Use lambda in [0, 1] and decay over the full schedule")
-    if cfg["explore"] != 0 or cfg["mutation_base"] != "unit":
-        raise ValueError("This policy audit requires fresh policy draws and unit mutation base")
-    if cfg["replay_mode"] not in ("high_weight", "uniform_fifo"):
-        raise ValueError("Expected high_weight or uniform_fifo replay")
-    if not 0 < cfg["replay_top_fraction"] <= 1:
-        raise ValueError("replay_top_fraction must be in (0, 1]")
-    eligible = cfg["capacity"]
-    if cfg["replay_mode"] == "high_weight":
-        eligible = math.ceil(cfg["replay_top_fraction"] * eligible)
-    if not 0 <= cfg["replay"] <= min(eligible, cfg["batch"] - 2):
-        raise ValueError("Replay must fit the eligible pool and leave two fresh paths for variance estimates")
-    return cfg
-
-
 def probe_gradients(sub,tb,params):
     # autograd.grad leaves accumulated parameter gradients untouched.
-    groups=list(params)
-    flat=[p for key in groups for p in params[key]]
+    flat=[p for group in params.values() for p in group]
     def get(loss):
         g=torch.autograd.grad(loss,flat,retain_graph=True,allow_unused=True)
-        return [torch.zeros_like(p).flatten().double() if x is None else x.detach().flatten().double()
-                for x,p in zip(g,flat)]
-    x,y=get(sub),get(tb)
+        return torch.cat([torch.zeros_like(p).flatten().double() if x is None else x.detach().flatten().double()
+                          for x,p in zip(g,flat)])
+    return torch.stack((get(sub),get(tb)))
+
+
+def probe_stats(gradients,params):
+    """Measure norms and cosine similarity after averaging microbatch gradients."""
     result={}
-    def measure(i,j,label):
-        a,b=torch.cat(x[i:j]),torch.cat(y[i:j])
+    def measure(pair,label):
+        a,b=pair
         na,nb=a.norm().item(),b.norm().item()
         result['norm_sub_'+label]=na
         result['norm_tb_'+label]=nb
         result['cos_'+label]=(a.dot(b).item()/(na*nb)) if na and nb else None
-    measure(0,len(x),'all')
+    measure(gradients,'all')
     k=0
-    for key in groups:
-        end=k+len(params[key])
-        measure(k,end,key)
+    for key,group in params.items():
+        end=k+sum(p.numel() for p in group)
+        measure(gradients[:,k:end],key)
         k=end
     return result
 
 
+def checkpoint_step(saved):
+    """The scheduler advances every update, even if no metrics are logged."""
+    step = saved['step']
+    if step < 0 or saved['scheduler']['last_epoch'] != step:
+        raise ValueError('Checkpoint step and scheduler disagree')
+    previous = 0
+    for row in saved['history']:
+        if not previous < row['step'] <= step:
+            raise ValueError('Checkpoint history has inconsistent update numbers')
+        previous = row['step']
+    return step
+
+
+def open_history(path, history):
+    """Recover missing rows or discard uncheckpointed rows after an interruption."""
+    if history or path.exists():
+        expected = ''.join(json.dumps(row, allow_nan=False) + '\n' for row in history)
+        if not path.exists() or path.read_bytes() != expected.encode():
+            path.write_text(expected)
+    return path.open('a')
+
+
 def atomic_save(obj,path):
-    tmp=path.with_suffix('.tmp')
+    tmp=path.with_name('.'+path.name+'.tmp')
     torch.save(obj,tmp)
     tmp.replace(path)
 
@@ -71,9 +74,13 @@ def atomic_save(obj,path):
 def train(options,resume=None,stop=None):
     if resume:
         saved=read_checkpoint(resume)
-        if options: raise ValueError('Resume restores all settings including device and schedule')
-        cfg=saved['config']
-    else: cfg=configure(options)
+        if options.keys() - set(LOG_SETTINGS):
+            raise ValueError('Only logging intervals can be changed on resume')
+        recorded = saved['config']
+        cfg = configure({**normalize_checkpoint(recorded), **options})
+    else:
+        cfg=configure(options)
+        recorded=cfg
     device=torch.device(cfg['device'])
     gpu=device.type=='cuda'
     if gpu and not torch.cuda.is_available(): raise RuntimeError('Requested CUDA is unavailable')
@@ -88,133 +95,127 @@ def train(options,resume=None,stop=None):
     observations=read_data(cfg['data'])
     obs_map={o.name:o for o in observations}
     dataset=[o.to_dict() for o in observations]
-    oracle=None
     model=network(cfg).to(device)
-    if model.flow_encoder is not None:
-        raise ValueError("Expected a single shared encoder")
     parameters={'encoder':[],'policy':[],'flow':[]}
     for name,p in model.named_parameters():
         group='encoder' if name.startswith('encoder.') else 'flow' if name.startswith('flow') else 'policy'
         parameters[group].append(p)
     opt=torch.optim.Adam([dict(params=v,lr=cfg['flow_lr'] if k=='flow' else cfg['lr'])
                           for k,v in parameters.items() if v])
-    horizon=cfg['decay_steps'] or cfg['steps']
-    scheduler=torch.optim.lr_scheduler.LambdaLR(opt,lambda i: .55+.45*math.cos(math.pi*min(i,horizon)/horizon))
+    horizon=cfg['decay_steps']
+    floor=cfg['min_lr_ratio']
+    def lr_ratio(i):
+        return (1+floor)/2+(1-floor)/2*math.cos(math.pi*min(i,horizon)/horizon)
+    scheduler=torch.optim.lr_scheduler.LambdaLR(opt,lr_ratio)
     out=Path(cfg['out'])
+    files=cfg['files']
+    recovery=out/files['latest']
     replay=Replay(cfg['capacity'],cfg['replay_mode'],cfg['replay_top_fraction'])
     history=[]
+    step=0
+    elapsed=0.
     if resume:
         if dataset!=saved['observations']: raise ValueError('Training observations changed')
         model.load_state_dict(saved['model'])
         opt.load_state_dict(saved['optimizer'])
         scheduler.load_state_dict(saved['scheduler'])
+        step=checkpoint_step(saved)
         history=saved['history']
+        elapsed=saved.get('seconds', history[-1]['seconds'] if history else 0.)
         rng.bit_generator.state=saved['rng']
         replay.restore(saved['replay'],obs_map)
         torch.set_rng_state(saved['torch_rng'])
         random.setstate(saved['python_rng'])
         if gpu: torch.cuda.set_rng_state(saved['cuda_rng'])
-        if (out/'latest.pt').exists() and len(read_checkpoint(out/'latest.pt')['history'])>len(history):
+        if recovery.exists() and not recovery.samefile(resume) and read_checkpoint(recovery)['step'] > step:
             raise ValueError('A newer training state exists')
     else:
         out.mkdir(parents=True,exist_ok=False)
         cfg['initialized_from']=None
         cfg['parameters']=sum(p.numel() for p in model.parameters() if p.requires_grad)
         (out/'config.json').write_text(json.dumps(cfg,indent=2))
-    def save():
-        snap=dict(config=cfg,model=model.state_dict(),step=len(history))
-        if len(history)%500==0 or len(history)==end:
-            atomic_save(snap,out/f'step{len(history):06d}.pt')
+    def save(step):
+        every=cfg['snapshot_every']
+        snapshot=step==cfg['steps'] or (every and (step%every==0 or step==end))
+        latest=step%cfg['save_every']==0 or step==end
+        if not (snapshot or latest): return
+        snap=dict(config=recorded,model=model.state_dict(),step=step)
+        if snapshot:
+            atomic_save(snap,out/files['snapshot'].format(step=step))
+        if not latest: return
         atomic_save(dict(**snap,optimizer=opt.state_dict(),scheduler=scheduler.state_dict(),
-                         history=history,replay=replay.state(),rng=rng.bit_generator.state,
+                         history=history,seconds=elapsed,replay=replay.state(),rng=rng.bit_generator.state,
                          observations=dataset,torch_rng=torch.get_rng_state(),python_rng=random.getstate(),
-                         cuda_rng=torch.cuda.get_rng_state() if gpu else None),out/'latest.pt')
+                         cuda_rng=torch.cuda.get_rng_state() if gpu else None),recovery)
     end=min(stop or cfg['steps'],cfg['steps'])
-    if not resume: save()
-    if end<len(history): raise ValueError('Stop precedes current update')
-    elapsed=history[-1]['seconds'] if history else 0.
-    with (out/'train.jsonl').open('w') as stream:
-        for row in history: print(json.dumps(row),file=stream)
-        for it in range(len(history)+1,end+1):
-            start=time.perf_counter()
+    if not resume:
+        save(0)
+    if end < step:
+        raise ValueError('Stop precedes current update')
+
+    interval = cfg['log_every']
+    stream = open_history(out / files['history'], history) if interval else nullcontext()
+    with stream as log:
+        for it in range(step + 1, end + 1):
+            start = time.perf_counter()
             opt.zero_grad(set_to_none=True)
-            max_q_diff=0.
-            fresh=[];old=[];unique=0;losses=[];times=[0.,0.,0.]
+            fresh, losses = [], []
+            replayed = 0
+            probe = interval and cfg['probe_every'] and it % cfg['probe_every'] == 0
+            probes = None
             for _ in range(cfg['accum']):
-                reused=replay.draw(cfg['replay'],rng)
-                pool=len(dataset)
-                chosen=[observations[j] for j in rng.integers(pool,size=cfg['batch']-len(reused))]
-                tick=time.perf_counter()
+                reused = replay.draw(cfg['replay'], rng)
+                replayed += len(reused)
+                chosen = [observations[j] for j in rng.integers(len(dataset), size=cfg['batch']-len(reused))]
                 try:
-                    paths=rollout(model,chosen,rng,cfg['cap'],cfg['mutation_base'],cfg['explore'])
-                except CapExceeded as e:
-                    (out/'failure.json').write_text(json.dumps(dict(step=it,**e.details)))
+                    paths = rollout(model, chosen, rng, cfg['cap'], cfg['mutation_base'], cfg['explore'])
+                except CapExceeded as exc:
+                    (out / 'failure.json').write_text(json.dumps(dict(step=it, **exc.details)))
                     raise
-                times[0]+=time.perf_counter()-tick
-                tick=time.perf_counter()
-                fresh.extend(paths);old.extend(reused)
-                q,k,v,mask,groups,num=rescore(model,paths+reused,oracle,cfg['chunk'])
-                # Sampling and rescoring see different padding and batch sizes.
-                with torch.no_grad():
-                    checked=(q[:len(paths)]*mask[:len(paths)]).sum(1)
-                    sampled=checked.new_tensor([path.log_behavior for path in paths])
-                    diff=(checked-sampled).abs()
-                    max_q_diff=max(max_q_diff,diff.max().item())
-                    if not torch.allclose(checked,sampled,rtol=2e-6,atol=1e-5):
-                        raise ArithmeticError(f'Inconsistent policy replay, max log q difference {max_q_diff}')
-                unique+=num
-                loss=objective(q,k,v,mask,cfg['objective'],cfg['lam'],cfg['tb_weight'],groups)
-                # Keep the production objective and its reduction order unchanged.
-                tb=objective(q,k,v,mask,'TB')
-                sub=loss
-                current=((k.detach()-q.detach())*mask).sum(1)
-                stats_extra=dict(subtb=sub.item(),tb=tb.item(),logw_var=current.var().item(),
-                    fresh_logw_var=current[:len(paths)].var().item(),log_z=v[0,0].item())
-                if it in (1,33) or it%50==0:
-                    stats_extra.update(probe_gradients(sub,tb,parameters))
-                if reused:
-                    stats_extra['replay_logw_at_draw']=sum(p.log_reward-p.log_behavior for p in reused)/len(reused)
-                    stats_extra['replay_logw_now']=((k.detach()-q.detach())*mask).sum(1)[len(paths):].mean().item()
-                    stats_extra['buffer_logw_mean']=sum(p.log_reward-p.log_behavior for p in replay.items)/len(replay.items)
-                times[1]+=time.perf_counter()-tick
-                tick=time.perf_counter()
+                fresh.extend(paths)
+                q, k, v, mask, groups, _ = rescore(model, paths + reused, chunk=cfg['chunk'])
+                # Only fresh policy draws have comparable behavior scores.
+                n_policy = len(paths) - cfg['explore']
+                if n_policy:
+                    with torch.no_grad():
+                        checked = (q[:n_policy] * mask[:n_policy]).sum(1)
+                        sampled = checked.new_tensor([p.log_behavior for p in paths[:n_policy]])
+                        if not torch.allclose(checked, sampled, rtol=2e-6, atol=1e-5):
+                            diff = (checked - sampled).abs().max().item()
+                            raise ArithmeticError(f'Inconsistent policy replay, max log q difference {diff}')
+
+                loss = objective(q, k, v, mask, cfg['objective'], cfg['lam'], cfg['tb_weight'], groups)
+                if probe:
+                    tb = loss if cfg['objective'] == 'TB' else objective(q, k, v, mask, 'TB')
+                    sub = loss if cfg['objective'] == 'SubTB' else objective(q, k, v, mask, 'SubTB', cfg['lam'])
+                    grads = probe_gradients(sub, tb, parameters)
+                    probes = grads if probes is None else probes.add_(grads)
                 losses.append(loss.detach())
-                (loss/cfg['accum']).backward()
-                times[2]+=time.perf_counter()-tick
-            norms={}
-            for name,params in parameters.items():
-                gs=[p.grad.detach().norm() for p in params if p.grad is not None]
-                if gs: norms[name]=torch.stack(gs).norm()
-            norm=torch.nn.utils.clip_grad_norm_(model.parameters(),cfg['clip'],error_if_nonfinite=True)
-            lr=opt.param_groups[0]['lr']
-            opt.step();scheduler.step()
-            if cfg['replay']: replay.add(fresh,rng)
-            stats=torch.stack([torch.stack(losses).mean(),norm,*norms.values()]).tolist()
-            if not all(map(math.isfinite,stats)): raise FloatingPointError('Invalid update')
-            duration=time.perf_counter()-start
-            elapsed+=duration
-            all_paths=fresh+old
-            row=dict(step=it,seconds=elapsed,loss=stats[0],grad=stats[1],lr=lr,
-                     rollout_s=times[0],rescore_s=times[1],backward_s=times[2],
-                     fresh=len(fresh),replayed=len(old),encoded=unique,updates_s=1/duration,
-                     paths_s=len(fresh)/duration,jumps=sum(p.size for p in all_paths),
-                     longest=max(p.size for p in all_paths),memory_mb=torch.cuda.max_memory_allocated()/2**20 if gpu else None)
-            row.update(stats_extra)
-            row.update({'grad_'+k:x for k,x in zip(norms,stats[2:])})
-            for key,seq in [('fresh',fresh),('replay',old)]:
-                if seq:
-                    row[key+'_length']=sum(p.size for p in seq)/len(seq)
-                    row[key+'_reward']=sum(p.log_reward for p in seq)/len(seq)
-                    row[key+'_recomb']=sum(p.count for p in seq)/len(seq)
-                    row[key+'_orders']=len({tuple(a.i for a in p.actions if a.kind=='M') for p in seq})
-            rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            peak=rss/(2**20 if sys.platform=='darwin' else 1024)
-            row.update(peak_mib=max(peak,history[-1]['peak_mib'] if history else 0.),
-                       updates_per_s=it/elapsed, lengths=[p.size for p in all_paths],
-                       logq_max_error=max_q_diff)
-            history.append(row)
-            print(json.dumps(row,allow_nan=False),file=stream,flush=True)
-            if it%cfg['log_every']==0 or it==end:
-                print(out,it,round(elapsed,2),'s',round(row['loss'],5),'loss',row['longest'],'max jumps',flush=True)
-            if it%cfg['save_every']==0 or it==end: save()
-    return model,history
+                (loss / cfg['accum']).backward()
+
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg['clip'], error_if_nonfinite=True)
+            mean_loss = torch.stack(losses).mean().item()
+            if not math.isfinite(mean_loss):
+                raise FloatingPointError('Invalid loss')
+            lr = opt.param_groups[0]['lr']
+            opt.step()
+            scheduler.step()
+            if cfg['replay']:
+                replay.add(fresh, rng)
+            elapsed += time.perf_counter() - start
+
+            report = interval and (it % interval == 0 or it == end)
+            if report or probe:
+                row = dict(step=it, loss=mean_loss, lr=lr, grad=norm.item(), seconds=elapsed,
+                           fresh=len(fresh), replayed=replayed)
+                if gpu:
+                    row['memory_mb'] = torch.cuda.max_memory_allocated() / 2**20
+                if probe:
+                    row.update(probe_stats(probes / cfg['accum'], parameters))
+                history.append(row)
+                print(json.dumps(row, allow_nan=False), file=log, flush=True)
+                if report:
+                    print(f"seed {seed}  step {it}/{cfg['steps']}  loss {mean_loss:.5g}  "
+                          f"lr {lr:.4g}  {elapsed:.1f}s", flush=True)
+            save(it)
+    return model, history

@@ -103,7 +103,7 @@ def collect(job):
     check_training_sources(spec["training_sources"])
     if (spec["seed"]!=s or spec["arm"]!=a or spec["model"]!=load(model/"config.json")
         or spec["device"] not in ("cpu","cuda") or "config.yaml" not in spec["engines"]
-        or spec["checkpoint"]!=sha(model/f"step{T:06d}.pt") or spec["prefixes"]!=[N]
+        or spec["checkpoint"]!=sha(model/PLAN["paths"]["snapshot"].format(step=T)) or spec["prefixes"]!=[N]
         or spec["cap"]!=EVAL["cap"] or spec["batch"]!=EVAL["batch"] or spec["observation"]!=sha(OBS)
         or spec["rescore_batch_stride"]!=16 or spec["top_count"]!=math.ceil(N/100)
         or spec["truth"]!=sha(ROOT/"data/S4/truth/test.jsonl") or spec["training_sources"]!=load(model/"sources.json")
@@ -135,7 +135,6 @@ def collect(job):
              tmrca_sd=np.sqrt(np.var(times,axis=0,ddof=1).mean()),
              count_tv=pdist(padded,metric="cityblock").mean()/2,
              **wbio[["tmrca_rmse","rf","count_crps","clade_brier"]].mean().to_dict())
-    print("Verified",s,a,stage,flush=True)
     return fit,rows,bio
 
 

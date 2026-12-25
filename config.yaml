@@ -1,39 +1,58 @@
-# ARGFlow ICML baseline (E5.4 B). One fit per seed on the S4 observation.
-seeds: [17, 27, 37, 47, 57]
+# Edit the seed list here. Each seed gets a separate fit.
+seeds: [0]
+all_seeds: true                 # false runs just the first listed seed
 observation: data/S4/test.jsonl
 
+# Absolute paths or paths relative to fit.py.
+output_dir: results
+run: null                       # Optional name under paths.runs
+variant: default                # A label for this model
+paths:
+  runs: runs                    # Use "." to put named runs directly under output_dir
+  train: train                  # Directory for checkpoints and training logs
+  eval: eval                    # Directory for sampled histories and scores
+  fit: "{seed}/{variant}"       # Relative to train or eval, e.g. "model-{seed}"
+  latest: latest.pt             # Full checkpoint used to resume training
+  snapshot: "step{step:06d}.pt" # Model-only snapshots
+  history: train.jsonl          # Training metrics
+
 training:
-  device: cuda                  # Use --device cpu for a local check.
+  device: cuda                  # cpu or cuda
   threads: 1
-  steps: 5000                   # Cosine decay over the full run to 10% of each LR
+  steps: 5000
   width: 32
   depth: 2
   pair_features: true
+  flow: shared                  # shared, detached, separate or source
   flow_prior: true
-  mutation_base: unit
-  amp: false
+  mutation_base: unit           # unit or physical
+  split_scale: 1.0              # Multiplier on proposal recombination odds
+  amp: false                    # BF16 on supported GPUs
 
-  # G2 uses SubTB with one shared encoder and no added TB term.
-  arm: G2
-  lam: 0.99                     # SubTB lambda
-  tb_weight: 0.0
-  lr: 0.001                     # Adam, encoder and policy
+  objective: SubTB              # SubTB, Hybrid, DB, TB or VI
+  lam: 0.99                     # Geometric weighting for SubTB and Hybrid
+  tb_weight: 0.0                # Hybrid adds this multiple of TB to SubTB
+  lr: 0.001                     # Adam learning rate for encoder and policy
   flow_lr: 0.002
+  decay_steps: null             # null uses steps for the cosine schedule
+  min_lr_ratio: 0.1             # Fraction of the initial rates at the end of decay
   clip: 10.0
 
-  batch: 8
-  explore: 0
-  replay_mode: high_weight      # Rank by log R minus log q at collection time.
-  capacity: 256                 # FIFO. First 32 updates use only fresh paths.
-  replay: 2                     # Six fresh + two replay paths once full.
-  replay_top_fraction: 0.10     # Sample without replacement from the top 26.
+  batch: 8                      # Paths per microbatch, including replay
+  accum: 1                      # Microbatches per optimizer update
+  explore: 0                    # Fresh paths drawn from the base proposal
+  replay: 2                     # Set to 0 to disable replay
+  replay_mode: high_weight      # high_weight or uniform_fifo, see README for others
+  capacity: 256
+  replay_top_fraction: 0.10     # Eligible fraction for high_weight replay
   chunk: 64                     # States per neural rescoring call
   cap: 10000                    # Maximum decisions per trajectory
-  save_every: 25
-  log_every: 25
+  save_every: 25                # Recovery checkpoint interval
+  snapshot_every: 500           # 0 keeps only the final snapshot
+  log_every: 25                 # Console and JSONL interval, 0 disables both
+  probe_every: 0                # Optional extra gradient comparisons every N steps
 
-# Quick GPU evaluation. Two banks of 512 = 1,024 histories per trained model.
-# Set draws to 256 for 512 total. Keep key_step fixed to compare runs.
+# Optional for fit.py. These settings are used by the S4 evaluation scripts.
 evaluation:
   device: cuda
   master: 561210

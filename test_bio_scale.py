@@ -78,7 +78,8 @@ def make_bank(root, seed, arm, rep):
             events = [dict(e, dt=e['dt'] * (1+i)) for e in actual['events']]
             print(json.dumps(dict(draw=i, events=events, logw=np.log(ratio),
                                   log_reward=np.log(ratio), log_q=0.)), file=f)
-    key = [561210, seed, 5000, rep]
+    ev = bio_scale.PLAN['evaluation']
+    key = [ev['master'], seed, ev['key_step'], rep]
     checkpoint = f'{seed}-{arm}'
     marker = bank.parent / f'bank_{rep:02d}.json'
     marker.write_text(json.dumps(dict(rep=rep, checked=2, sha256=digest(bank), key=key,
@@ -91,10 +92,11 @@ def test_bank_alignment_recovery_and_checksum(scratch):
     truth = biology.project(obs, actual['events'])
     out = scratch / 'bio'
     out.mkdir()
-    bank, key, checkpoint = make_bank(scratch, 27, 'B', 1)
-    args = (out, bank, obs, truth, 27, 'B', 1, {'test':'key'}, key, checkpoint, 2)
+    seed, arm = bio_scale.SEEDS[0], bio_scale.ARMS[0]
+    bank, key, checkpoint = make_bank(scratch, seed, arm, 1)
+    args = (out, bank, obs, truth, seed, arm, 1, {'test':'key'}, key, checkpoint, 2)
     rows = score_bank(*args)
-    assert [(r['seed'], r['arm'], r['method']) for r in rows] == [(27,'B','B'), (27,'B','C')]
+    assert [(r['seed'], r['arm'], r['method']) for r in rows] == [(seed, arm, m) for m in 'BC']
     assert rows[0]['branch_relative_error'] == pytest.approx(0.5)
     assert rows[1]['branch_relative_error'] == pytest.approx(0.8)
     assert score_bank(*args)==rows
@@ -102,7 +104,7 @@ def test_bank_alignment_recovery_and_checksum(scratch):
     assert score_bank(*args)==rows
     with np.load(out/'B_1_2.npz') as d:
         np.testing.assert_allclose(d['tmrca'], d['true_tmrca'] * 1.5)
-    for index, bad in [(4, 17), (5, 'A'), (8, key+[0]), (9, 'other'), (10, 3)]:
+    for index, bad in [(4, seed+1), (5, arm+'-other'), (8, key+[0]), (9, 'other'), (10, 3)]:
         with pytest.raises(ValueError, match='Invalid sampling manifest'):
             score_bank(*args[:index], bad, *args[index+1:])
     with pytest.raises(ValueError, match='Inputs changed'):
@@ -110,12 +112,12 @@ def test_bank_alignment_recovery_and_checksum(scratch):
 
 
 def test_paired_banks_two_workers_and_protocol_integrity(scratch, monkeypatch):
-    monkeypatch.setattr(bio_scale, 'SEEDS', (17, 27))
+    monkeypatch.setattr(bio_scale, 'SEEDS', (1, 2))
     monkeypatch.setattr(bio_scale, 'REPS', 1)
     monkeypatch.setattr(bio_scale, 'N', 2)
     for seed in bio_scale.SEEDS:
         for arm in bio_scale.ARMS:
-            root = scratch / 'eval' / str(seed) / arm
+            root = bio_scale.eval_dir(scratch, seed, arm)
             bank, key, checkpoint = make_bank(root, seed, arm, 0)
             spec = dict(truth=digest(TRUTH), observation=digest(OBS), prefixes=[2],
                         keys=[key], checkpoint=checkpoint, arm=arm, seed=seed,
@@ -128,25 +130,27 @@ def test_paired_banks_two_workers_and_protocol_integrity(scratch, monkeypatch):
         (s, a, m) for s in bio_scale.SEEDS for a in bio_scale.ARMS for m in 'BC']
     for seed in bio_scale.SEEDS:
         for arm in bio_scale.ARMS:
-            path = scratch / 'eval' / str(seed) / arm / 'bio' / 'metrics.csv'
+            path = bio_scale.eval_dir(scratch, seed, arm) / 'bio' / 'metrics.csv'
             with path.open() as f:
                 assert list(csv.DictReader(f)) == [
                     r for r in rows if int(r['seed']) == seed and r['arm'] == arm]
-    for change in (dict(model={'seed':7}), dict(seed=7), dict(arm='A'),
-                   dict(keys=[[561210, 27, 5000, 1]]), dict(truth='other'),
+    for change in (dict(model={'seed':seed+1}), dict(seed=seed+1), dict(arm=arm+'-other'),
+                   dict(keys=[key[:-1]+[1]]), dict(truth='other'),
                    dict(stage='unexpected'), dict(step=-1)):
         (root / 'protocol.json').write_text(json.dumps(dict(spec, **change)))
         with pytest.raises(ValueError, match='Sampler protocol differs'):
-            bio_scale.protocol(root, 27, 'B')
+            bio_scale.protocol(root, seed, arm)
 
 
 def test_wait_requires_completion_marker_and_stops_on_failure(scratch):
-    partial = scratch / 'eval/17/B/banks/bank_00.jsonl.gz'
+    root = bio_scale.eval_dir(scratch, bio_scale.SEEDS[0], bio_scale.ARMS[0])
+    partial = root / 'banks/bank_00.jsonl.gz'
     partial.parent.mkdir(parents=True)
     partial.touch()
-    with pytest.raises(FileNotFoundError, match='Waiting for 10 complete banks'):
+    count = len(bio_scale.SEEDS) * len(bio_scale.ARMS) * bio_scale.REPS
+    with pytest.raises(FileNotFoundError, match=f'Waiting for {count} complete banks'):
         bio_scale.score_all(scratch, wait=False, workers=2)
-    failure = scratch / 'eval/17/B/failures/0.json'
+    failure = root / 'failures/0.json'
     failure.parent.mkdir()
     failure.write_text('{}')
     with pytest.raises(RuntimeError, match='Sampling reported a failure'):

@@ -4,7 +4,9 @@ import json
 import numpy as np
 import pandas as pd
 
-from configuration import ROOT, OUT, PLAN
+from configuration import ROOT, evaluation_plan, fit_directory
+
+OUT, PLAN = evaluation_plan()
 SEEDS, STAGES = PLAN["seeds"], list(PLAN["stages"])
 ARMS = list(PLAN["arms"])
 N = PLAN["evaluation"]["draws"]
@@ -23,7 +25,8 @@ def sha(path):
 def folder(kind,seed,a,stage):
     if stage != "final":
         raise ValueError("Only the final checkpoint is evaluated")
-    return OUT/kind/str(seed)/a
+    paths = PLAN["paths"]
+    return fit_directory(OUT / paths[kind], paths, seed, a)
 
 
 def save(name, rows, allow_na=False):

@@ -32,7 +32,9 @@ def sampler_runtime(device):
 ])
 def test_bank_device_and_reproducibility(tmp_path, monkeypatch, sampler_runtime, device):
     # At initialization the zero output heads give the analytic unit proposal.
-    cfg = configure(dict(training_settings(17, device="cpu"), width=8, depth=1))
+    seed, arm = sample.SEEDS[0], sample.ARMS[0]
+    cfg = configure(dict(training_settings(seed, device="cpu"), width=8, depth=1,
+                         mutation_base="unit", split_scale=1., amp=False))
     ck = tmp_path / "tiny.pt"
     torch.save(dict(config=cfg, model=network(cfg).state_dict(), step=sample.STEP), ck)
     digest = sample.sha(ck)
@@ -60,12 +62,13 @@ def test_bank_device_and_reproducibility(tmp_path, monkeypatch, sampler_runtime,
     def draw(folder, rep):
         root = tmp_path / folder
         monkeypatch.setattr(sample, "EVAL", root)
-        out = root / "17/B"
-        for name in ("banks", "progress", "failures"):
+        out = sample.eval_dir(seed, arm)
+        for name in ("banks", "failures"):
             (out / name).mkdir(parents=True, exist_ok=True)
-        record = sample.run_bank(17, "B", rep, digest, device=device)
+        record = sample.run_bank(seed, arm, rep, digest, device=device)
+        assert not (out / "progress").exists()
         assert record["device"] == device
-        assert record["key"] == sample.key(17, rep)
+        assert record["key"] == sample.key(seed, rep)
         assert record["checked"] == record["rescored"] == sample.DRAWS
         assert record["menu_rows"] > 0 and record["max_target_error"] <= 1e-7
         assert record["max_logq_error"] < 1e-5
@@ -96,4 +99,4 @@ def test_unavailable_gpu_fails_before_checkpoint_load(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(sample, "protocol", lambda *a, **kw: pytest.fail("Opened checkpoint"))
     with pytest.raises(RuntimeError, match="CUDA requested but unavailable"):
-        sample.evaluate(1, [(17, "B")], device="cuda")
+        sample.evaluate(1, [(sample.SEEDS[0], sample.ARMS[0])], device="cuda")

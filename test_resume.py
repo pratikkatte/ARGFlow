@@ -8,13 +8,14 @@ import subprocess
 import sys
 
 import pytest
+import torch
 import yaml
 
+from configuration import LEGACY_FILES, load_config, training_settings
 from training import read_checkpoint
 
 
 ROOT = Path(__file__).resolve().parent
-SEED_DIR = Path("results/train/17")
 OLD_LAUNCHER = "45f4e1bc149536bc19cbe1949662b335ece035935b706fc90c086d435dd27234"
 LOADERS = {
     "c9306cc": "e09b4ff2fe8c10234bf7204820092ff508b54a0aa95c15c265006be790716b9a",
@@ -22,12 +23,18 @@ LOADERS = {
 }
 
 
+def model_dir(work, run=None):
+    cfg = load_config(work / "config.yaml")
+    cfg["run"] = run
+    return work / training_settings(cfg["seeds"][0], config=cfg)["out"]
+
+
 def launch(work, stop, expect_success=True, run=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ARGFLOW_")}
     if run is not None:
         env["ARGFLOW_RUN"] = run
     result = subprocess.run(
-        [sys.executable, "-B", "fit.py", "--seed", "17", "--device", "cpu", "--stop", str(stop)],
+        [sys.executable, "-B", "fit.py", "--seed-index", "0", "--device", "cpu", "--stop", str(stop)],
         cwd=work, env=env, capture_output=True, text=True, timeout=120,
     )
     assert (result.returncode == 0) == expect_success, result.stdout + result.stderr
@@ -43,6 +50,10 @@ def initial_run(tmp_path_factory):
         shutil.copytree(ROOT / name, work / name, ignore=shutil.ignore_patterns("__pycache__"))
     (work / "data/S4").mkdir(parents=True)
     shutil.copy2(ROOT / "data/S4/test.jsonl", work / "data/S4")
+    cfg = yaml.safe_load((work / "config.yaml").read_text())
+    cfg.update(output_dir="outputs", run=None)
+    cfg["paths"] = LEGACY_FILES.copy()
+    (work / "config.yaml").write_text(yaml.safe_dump(cfg))
     launch(work, 1)
     return work
 
@@ -57,12 +68,13 @@ def update(work, section, **changes):
 @pytest.mark.parametrize("release,interrupted", [("c9306cc", True), ("7990f80", False)])
 def test_evaluation_change_resumes_legacy_fit(initial_run, tmp_path, release, interrupted):
     work = shutil.copytree(initial_run, tmp_path / "run")
-    root = work / SEED_DIR / "B"
-    inputs = root.parent / "B.inputs.json"
+    root = model_dir(work)
+    inputs = root.with_name(root.name + ".inputs.json")
     stamp = root / "sources.json"
     sources = json.loads(inputs.read_text())
     sources["fit.py"] = OLD_LAUNCHER
     sources["configuration.py"] = LOADERS[release]
+    sources["training/engine.py"] = "528f4cee19e55bf80a4986280f606a4037ad119fc783a14f4b79c36522e9fca7"
     inputs.write_text(json.dumps(sources, indent=2))
     if interrupted:
         # An interrupted process may have saved latest.pt before sources.json.
@@ -70,6 +82,14 @@ def test_evaluation_change_resumes_legacy_fit(initial_run, tmp_path, release, in
     else:
         stamp.write_bytes(inputs.read_bytes())
     previous = read_checkpoint(root / "latest.pt")
+    # Recreate the original checkpoint schema, including the fixed engine fields.
+    old = previous["config"]
+    for key in ("min_lr_ratio", "snapshot_every", "probe_every", "files"):
+        del old[key]
+    old.update(arm="G2", hybrid_flow="shared", curriculum=0, wandb=False,
+               flow_penalty=0., policy_penalty=0.)
+    (root / "config.json").write_text(json.dumps(old))
+    torch.save(previous, root / "latest.pt")
     update(work, "evaluation", device="cpu", draws=256)
     launch(work, 2)
     resumed = read_checkpoint(root / "latest.pt")
@@ -84,7 +104,7 @@ def test_changed_training_batch_keeps_original_files(initial_run, tmp_path):
     update(work, "training", batch=128)
 
     def snapshot():
-        return {p: p.read_bytes() for p in (work / SEED_DIR).rglob("*") if p.is_file()}
+        return {p: p.read_bytes() for p in model_dir(work).parent.rglob("*") if p.is_file()}
 
     before = snapshot()
     message = launch(work, 2, expect_success=False)
@@ -95,11 +115,11 @@ def test_changed_training_batch_keeps_original_files(initial_run, tmp_path):
 
 def test_named_fit_is_separate(initial_run, tmp_path):
     work = shutil.copytree(initial_run, tmp_path / "run")
-    original = work / SEED_DIR / "B/latest.pt"
+    original = model_dir(work) / "latest.pt"
     before = original.read_bytes()
     update(work, "training", batch=10)
     launch(work, 1, run="other-batch")
-    named = work / "results/runs/other-batch/train/17/B/latest.pt"
+    named = model_dir(work, "other-batch") / "latest.pt"
     saved = read_checkpoint(named)
     assert saved["config"]["batch"] == 10
     assert saved["config"]["out"] == str(named.parent.relative_to(work))
@@ -107,13 +127,13 @@ def test_named_fit_is_separate(initial_run, tmp_path):
 
 
 def test_orphan_launch_without_model_can_restart(initial_run, tmp_path):
-    work = shutil.copytree(initial_run, tmp_path / "run", ignore=shutil.ignore_patterns("results"))
-    inputs = work / SEED_DIR / "B.inputs.json"
+    work = shutil.copytree(initial_run, tmp_path / "run", ignore=shutil.ignore_patterns("outputs"))
+    root = model_dir(work)
+    inputs = root.with_name(root.name + ".inputs.json")
     inputs.parent.mkdir(parents=True)
-    shutil.copy2(initial_run / SEED_DIR / inputs.name, inputs)
+    shutil.copy2(model_dir(initial_run).parent / inputs.name, inputs)
     update(work, "training", batch=10)
     launch(work, 1)
-    root = inputs.parent / "B"
     assert read_checkpoint(root / "latest.pt")["config"]["batch"] == 10
     manifest = json.loads(inputs.read_text())
     assert manifest == json.loads((root / "sources.json").read_text())

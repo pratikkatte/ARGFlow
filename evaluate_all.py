@@ -5,12 +5,16 @@ import subprocess
 import sys
 import time
 
-from configuration import ROOT, OUT, PLAN
+from configuration import ROOT, evaluation_plan, fit_directory
+
+OUT, PLAN = evaluation_plan()
 
 
 def ready(wait):
-    fits = [OUT / 'train' / str(seed) / arm for seed in PLAN['seeds'] for arm in PLAN['arms']]
-    checkpoint = f"step{PLAN['updates']:06d}.pt"
+    paths = PLAN['paths']
+    fits = [fit_directory(OUT / paths['train'], paths, seed, arm)
+            for seed in PLAN['seeds'] for arm in PLAN['arms']]
+    checkpoint = paths['snapshot'].format(step=PLAN['updates'])
     while True:
         for path in fits:
             if (path / 'failure.json').exists():
@@ -25,9 +29,9 @@ def ready(wait):
 
 
 def launch(script, *args):
-    with (OUT / f'final_{script}.log').open('a') as stream:
-        return subprocess.Popen([sys.executable, '-B', '-u', script + '.py', *args],
-                                stdout=stream, stderr=subprocess.STDOUT, cwd=ROOT)
+    # This parent reports job progress. Keep child tracebacks and warnings on stderr.
+    return subprocess.Popen([sys.executable, '-B', '-u', script + '.py', *args],
+                            stdout=subprocess.DEVNULL, cwd=ROOT)
 
 
 def run(workers, wait, device):
@@ -39,11 +43,9 @@ def run(workers, wait, device):
     try:
         with launch('sample', '--workers', str(workers), '--device', device) as sampler:
             if sampler.wait():
-                log = (OUT / 'final_sample.log').read_text().splitlines()
-                reason = log[-1] if log else 'See results/final_sample.log'
-                raise RuntimeError(f"Sampling failed. {reason}")
+                raise RuntimeError(f"Sampling failed with exit code {sampler.returncode}")
         if scorer.wait():
-            raise RuntimeError("Scoring failed. See results/final_bio_scale.log")
+            raise RuntimeError(f"Scoring failed with exit code {scorer.returncode}")
     finally:
         if scorer.poll() is None:
             scorer.terminate()

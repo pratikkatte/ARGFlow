@@ -1,79 +1,98 @@
-# ARGFlow · ICML GPU baseline
+# ARGFlow
 
-This branch packages the 5,000-update marginalized ARGFlow model from E5.4 B. Edit [config.yaml](config.yaml) to tune it. The training launcher, checkpoint validator and CPU evaluation all read that file.
+Edit [config.yaml](config.yaml) and run `python fit.py` from this directory. The trainer reads the configured observations, trains the policy, and saves checkpoints. It works independently of Slurm and the evaluation scripts.
 
-The model trains on one simulated S4 observation with six haplotypes, 11 SNPs and 3,000 bases. It integrates waiting times during training and samples them conditionally during inference. Only the evaluation uses the simulated genealogy.
+## Run a fit
 
-## Start on a GPU
-
-Use Python 3.10 or later on Linux with a CUDA-enabled PyTorch build for your cluster. Run these commands in the checkout root inside your activated environment.
+Use Python 3.10 or later on Linux. For GPU training, use a CUDA-enabled PyTorch build compatible with the node's driver. After activating the environment, run
 
 ```bash
-python3 -m pip install -r requirements.txt
-python3 -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0))'
-python3 -B fit.py --dry-run
-python3 -B -u fit.py --seed 17 --stop 50 --test-dir smoke
-python3 -B -u fit.py --seed 17
+python -m pip install -r requirements.txt
+python fit.py --dry-run
+python fit.py
 ```
 
-The last command runs the full schedule on one GPU. Omitting the seed selects the first seed in the YAML file. The 50-update test exercises replay and writes to a separate directory. For a local CPU test use `python3 -B fit.py --device cpu --stop 50 --test-dir smoke-cpu`.
+The dry run validates the observations and prints the effective settings and parameter count without creating checkpoints. The supplied config trains one seed on CUDA. Change `seeds` to run more fits. Use `training.device: cpu` for CPU training. You can also run `./fit.py` with an activated Python environment.
 
-## Reference settings
+When the active Conda environment contains PyTorch, `fit.py` and `sample.py` prefer its packages over the per-user installation in `~/.local`. Packages installed only in the user directory remain available. This affects only those commands.
 
-| Setting | Value |
+To try a few updates in a separate directory or use a different YAML file, run
+
+```bash
+python fit.py --device cpu --stop 3 --test-dir smoke-cpu
+cp config.yaml my-fit.yaml
+# Edit my-fit.yaml, including the run name, before launching.
+python fit.py --config my-fit.yaml
+```
+
+The default file is beside `fit.py`. A relative `--config` path starts in the directory where you run the command. Relative data and output paths start in the directory containing `fit.py`, even with an alternate config. Absolute paths work too.
+
+## Configure training
+
+| YAML setting | Effect |
 |---|---|
-| Objective | Subtrajectory balance with λ = 0.99, no additional TB term |
-| Encoder | Shared width-32 transformer, two layers, 42,383 total parameters |
-| Optimizer | Adam, policy and encoder LR 0.001, flow LR 0.002, gradient norm clip 10 |
-| Schedule | Cosine decay to 10% of each starting LR over all 5,000 updates |
-| Batch | Eight fresh histories for 32 updates, then six fresh and two replayed |
-| Replay | FIFO capacity 256, sample two distinct entries from the top 26 by collection-time log importance weight |
-| Seeds | 17, 27, 37, 47, 57 |
-| Quick evaluation | 2 banks of 512 timed histories per seed, raw weights, no trimming |
+| `observation` | JSONL file with one or more uniquely named observations. See [the example](data/S4/test.jsonl) for the fields and [Observation](environment/__init__.py) for validation. Fresh observations are selected uniformly. |
+| `seeds`, `all_seeds` | List one or more distinct nonnegative integers. With `all_seeds: true`, training runs every listed seed in order. Set it to false for just the first seed. `--seed`, `--seed-index` or `--all-seeds` overrides the selection. |
+| `output_dir`, `run`, `variant` | Choose the output root, an optional run name and a model label. A named run adds `<paths.runs>/<run>/` under the output root. |
+| `training.objective` | Choose `SubTB`, `Hybrid`, `DB`, `TB` or `VI`. Use `Hybrid` to add `tb_weight` times TB to SubTB. VI needs `replay: 0` and `explore: 0`. |
+| `training.flow` | Use a shared encoder, detach its flow input, train a separate flow encoder, or predict flow only at the source with `shared`, `detached`, `separate` or `source`. |
+| `training.batch`, `accum` | Each update averages gradients over `accum` microbatches of `batch` paths each. The replay and exploration counts apply to each microbatch. |
+| `training.replay_mode` | `high_weight` and `uniform_fifo` start when the buffer fills and sample without replacement. Other supported modes are `reservoir`, `length`, `count`, `reward`, `diverse` and `legacy`. |
+| `training.explore` | Number of fresh paths drawn from the base proposal. Exploration plus replay must fit in a batch, with at least one fresh path. |
+| `training.decay_steps`, `min_lr_ratio` | Cosine decay runs for `steps` updates when `decay_steps` is null. Rates stay at their configured floor after decay. Set `min_lr_ratio: 1.0` for constant rates. |
+| `training.log_every` | Report progress and write a metrics row every N updates and at the final or paused update. Zero disables routine training output, the metrics file and gradient probes. |
+| `training.probe_every` | Optional comparison of SubTB and TB gradients every N updates. Positive values add diagnostic rows to the metrics file. The default is zero. |
 
-The YAML field `training.lam` controls SubTB λ. The trainer derives the decay horizon from `training.steps`. A temporary `--stop` preserves that horizon. The trajectory cap of 10,000 limits the number of actions in one history. The evaluation key includes a fixed stream identifier of 5,000 for matching across runs.
+See [config.yaml](config.yaml) for model width, depth, feature switches, learning rates, replay ranking, and logging. The optional `evaluation` section is used only by the S4 benchmark. Training accepts other observation files and never needs simulated truth.
 
-Replay starts when the FIFO fills. Eligible paths are ranked by log reward minus the log proposal probability recorded when sampled. Training rescores their actions under the current policy. The optimizer gives all eight paths equal weight.
+## Checkpoints and results
 
-## Train the five seeds
+Use `output_dir` for the root and `paths` for subdirectories and filenames. The local `results` symlink redirects writes to its target and stays out of Git. Check the destination with `readlink -f results`.
 
-For a single GPU, run the fits in sequence.
+For example, edit these fields in `config.yaml` to write a separate model and metrics file for each seed.
 
-```bash
-for seed in 17 27 37 47 57; do
-  python3 -B -u fit.py --seed "$seed" || exit 1
-done
+```yaml
+seeds: [3, 42]
+all_seeds: true
+output_dir: results
+run: null
+variant: small
+paths:
+  runs: runs
+  train: models
+  eval: predictions
+  fit: "{variant}-seed-{seed}"
+  latest: resume.pt
+  snapshot: "policy-{step:04d}.pt"
+  history: metrics.jsonl
 ```
 
-On Slurm, submit from a writable shared checkout with the Python environment already activated. Add the partition, GPU type and account required by your cluster. Each training task requests one GPU. The subsequent inference job requests one GPU and waits for every training task to succeed.
+This example saves recovery checkpoints to `results/models/small-seed-3/resume.pt` and `results/models/small-seed-42/resume.pt`. Inference looks up the final model snapshot in the same directory and writes under `results/predictions/`. Run `python fit.py --dry-run` to see the resolved directories and filenames.
+
+For a single seed, you can use `seed: 3` instead of the list and set `paths.fit` to a literal directory name. Multiple seeds require `{seed}` in the directory template. Set `paths.train` to `.` to put the fit directories directly under the output root. Each fit also stores its resolved settings in `config.json` and source and data hashes in `sources.json`.
+
+Repeat the same command to resume. `--stop` pauses at an absolute update while keeping the configured schedule. `save_every` controls the recovery checkpoint, including optimizer, scheduler, replay and random states. `snapshot_every` controls model-only snapshots. Set it to zero to keep just the final snapshot in addition to the recovery checkpoint.
+
+The metrics file records the update, loss, learning rate, gradient norm, elapsed training time, fresh and replay counts, and peak GPU memory when using CUDA. Logging intervals can change on resume. Recovery uses the checkpoint's update counter independently of logging. Failure reports and the files needed to validate a fit are saved even with logging disabled.
+
+The trainer checks the saved settings, code and observation hashes before resuming. Changes to evaluation settings are allowed. To keep a previous fit when tuning, set a new `run` name in the YAML. The optional `ARGFLOW_RUN` environment variable overrides `run`. The `--test-dir` flag replaces the training base directory and keeps the configured per-fit layout.
+
+## Slurm
+
+Submit from a shared checkout with the Python environment activated. Use `sbatch train.sbatch` for the same selection as `python fit.py`. To submit one array task per listed seed, use the helper below. It reads the array size from YAML. Preview the submission with `python submit_train.py --dry-run`.
 
 ```bash
-job=$(sbatch --parsable train.sbatch) &&
+job=$(python submit_train.py) &&
 sbatch --dependency="afterok:${job%%;*}" evaluate.sbatch
 ```
 
-The default array maps tasks 0–4 to the five YAML seeds in order. To limit concurrency to two GPUs, use `sbatch --array=0-4%2 train.sbatch`. If you change the seed list, set the last array index to its length minus one. For a short cluster test use `sbatch --array=0 train.sbatch --stop 50 --test-dir smoke`.
+For a short test, use `sbatch --array=0 train.sbatch --stop 50 --test-dir smoke`.
 
-## Resume and tune
+## S4 benchmark evaluation
 
-Each fit saves the model, Adam state, scheduler, replay buffer and random states to `results/train/<seed>/B/latest.pt` every 25 updates. Repeat the same command or resubmit the corresponding array task to resume. The final policy is `step005000.pt` under the default configuration. B identifies the original experiment in output paths.
+The evaluation and analysis scripts read the repository's `config.yaml`. They require the supplied S4 observation and its matching simulated genealogy. The trainer integrates waiting times and inference samples them conditionally.
 
-Changes to the evaluation section of `config.yaml` are compatible with training recovery, including checkpoints from `c9306cc` and `7990f80`. The trainer checks the original training code, data and resolved training settings before resuming. For example, rerun `python3 fit.py --seed 17` to resume the default run. Look for the saved update number in the log.
-
-If training settings changed, the error lists the differences. Restore the original values to resume. To train with the new settings and keep the old checkpoint, choose a new run name.
-
-```bash
-export ARGFLOW_RUN=batch128
-python3 fit.py --seed 17
-```
-
-Keep the same environment variable for all seeds, resubmissions, evaluation and analysis. The example writes under `results/runs/batch128/`. Reusing that name resumes its own checkpoint. Run `unset ARGFLOW_RUN` to return to the default `results/` directory. A separate `--test-dir` still takes precedence for training smoke tests.
-
-The original experiment ran on CPU. CUDA uses a different random stream for action selection. Timing and metrics can differ across devices. Neural evaluation and gradients run on the training device while environment transitions and feature construction use CPU work. The default disables mixed precision. Check that the smoke run succeeds before increasing the batch size or changing the precision.
-
-## GPU inference
-
-The default budget is **1,024 histories per model** (5,120 across five seeds). For 512 per model, leave `evaluation.banks` at 2 and set `evaluation.draws` to 256. The rollout batch of 128 is independent of the training batch. Two banks retain the between-bank diagnostics, but those estimates are noisy. Use this budget for quick comparisons. Rare extreme weights can be absent, so avoid comparing these ESS estimates directly with the earlier 20 × 8,192 benchmark.
+The default budget is **1,024 histories per model**. For 512 per model, leave `evaluation.banks` at 2 and set `evaluation.draws` to 256. The rollout batch of 128 is independent of the training batch. Two banks retain the between-bank diagnostics, but those estimates are noisy. Use this budget for quick comparisons. Rare extreme weights can be absent, so avoid comparing these ESS estimates directly with the earlier 20 × 8,192 benchmark.
 
 After the configured fits finish, run `sbatch evaluate.sbatch` or use these commands from an interactive GPU allocation.
 
@@ -84,13 +103,15 @@ python3 -B -u analyze.py
 
 One CUDA worker runs the policy, samples actions and rescores proposal probabilities. State transitions, conditional waiting times, likelihood checks, tree reconstruction and final statistics run on CPU. Each bank has separate random streams for actions, links and waiting times. Resuming after a completed bank preserves the other banks' seeds. CPU and CUDA samples differ. For CPU inference, run `python3 -B -u evaluate_all.py --device cpu --workers 2`, followed by the same analysis command. Requesting CUDA without a visible GPU fails explicitly.
 
-For a single-seed study, set `seeds: [17]` to evaluate just that checkpoint. Completed fits from the previous ICML release can be evaluated with new evaluation settings. Keep their training settings, code, input data and complete `results/train` directory. When changing inference settings or devices, archive existing evaluation outputs first, including `results/eval` and summary CSVs. The sampler refuses to mix protocols in one directory.
+Evaluation checks every seed in the YAML. Completed fits from the previous ICML release can be evaluated with new evaluation settings. Keep their training settings, code, input data and complete training directory. When changing inference settings or devices, archive existing evaluation outputs first, including the configured evaluation directory and summary CSVs. The sampler refuses to mix protocols in one directory.
 
 The sampler checks support, likelihood and selected proposal densities. It checks S4 inputs and independent scoring code against the hashes in `reference/e51.json`. Policy code must match its own training run.
 
-- `results/summary.csv` and `results/per_fit.csv` give pooled ESS fractions, weight concentration, evidence variability and individual bank summaries. Pooling uses all raw weights per seed. The headline ESS fraction is the geometric mean across seeds.
-- `results/banks.csv` gives each bank's ESS, largest weights and timing.
-- `results/biology_summary.csv` and `results/reconstruction.csv` compare direct sampling with self-normalized importance sampling, including pairwise TMRCA RMSE, rooted RF, clade Brier and recombination errors.
+The run directory contains the following tables.
+
+- `summary.csv` and `per_fit.csv` give pooled ESS fractions, weight concentration, evidence variability and individual bank summaries. Pooling uses all raw weights per seed. The headline ESS fraction is the geometric mean across seeds.
+- `banks.csv` gives each bank's ESS, largest weights and timing.
+- `biology_summary.csv` and `reconstruction.csv` compare direct sampling with self-normalized importance sampling, including pairwise TMRCA RMSE, rooted RF, clade Brier and recombination errors.
 
 ## Tests
 

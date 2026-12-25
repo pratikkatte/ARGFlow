@@ -28,10 +28,11 @@ for variable in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS',
 import numpy as np
 
 import biology
-from configuration import ROOT as HERE, OUT, PLAN
+from configuration import ROOT as HERE, evaluation_plan, fit_directory
 from importance import normalize
 
 
+OUT, PLAN = evaluation_plan()
 OBS = HERE / PLAN['observation']
 TRUTH = HERE / 'data/S4/truth/test.jsonl'
 SEEDS, ARMS = tuple(PLAN['seeds']), tuple(PLAN['arms'])
@@ -176,7 +177,6 @@ def score_bank(out, path, obs, truth, seed, arm, rep, sources, key, checkpoint, 
     temp = marker.with_suffix('.partial')
     temp.write_text(json.dumps(payload, indent=2, allow_nan=False)+'\n')
     temp.replace(marker)
-    print(f'Bio {seed}/{arm} bank {rep:02d} verified and scored in {elapsed:.2f}s', flush=True)
     return rows
 
 
@@ -189,7 +189,7 @@ def protocol(root, seed, arm):
             or spec['truth'] != digest(TRUTH) or spec['observation'] != digest(OBS)
             or spec['prefixes'] != [N] or spec['keys'] != keys):
         raise ValueError(f'Sampler protocol differs from the S4 biological task in {seed}/{arm}')
-    sources = {str(p.relative_to(HERE)): digest(p) for p in (
+    sources = {os.path.relpath(p, HERE): digest(p) for p in (
         OBS, TRUTH, HERE/'config.yaml', HERE/'configuration.py', path, Path(__file__).resolve(),
         HERE/'biology.py', HERE/'importance.py',
         HERE/'simulation/hudson.py', HERE/'evaluation/calibration.py')}
@@ -205,12 +205,17 @@ def write_rows(path, rows):
     temp.replace(path)
 
 
+def eval_dir(parent, seed, arm):
+    paths = PLAN['paths']
+    return fit_directory(parent / paths['eval'], paths, seed, arm)
+
+
 def score_all(parent, wait, workers):
     obs, actual = json.loads(OBS.read_text()), json.loads(TRUTH.read_text())
     if actual['name'] != obs['name']:
         raise ValueError('Observation and truth names differ')
     truth = biology.project(obs, actual['events'])
-    roots = {(s, a): parent / 'eval' / str(s) / a for s in SEEDS for a in ARMS}
+    roots = {(s, a): eval_dir(parent, s, a) for s in SEEDS for a in ARMS}
     pending = {(s, a, i) for s, a in roots for i in range(REPS)}
     results = []
     protocols = {}
@@ -218,7 +223,7 @@ def score_all(parent, wait, workers):
           flush=True)
     with ProcessPoolExecutor(max_workers=workers) as pool:
         while pending:
-            failure = next((parent / 'eval').glob('*/*/failures/*.json'), None)
+            failure = next((p for root in roots.values() for p in (root / 'failures').glob('*.json')), None)
             if failure:
                 raise RuntimeError(f'Sampling reported a failure in {failure}')
             jobs = {}

@@ -16,18 +16,25 @@ import math
 import multiprocessing
 import time
 
+from configuration import (ROOT, evaluation_plan, fit_directory, training_settings,
+                           check_training_sources, prefer_conda_packages, training_identity)
+
+if __name__ == '__main__':
+    prefer_conda_packages()
+
 import numpy as np
 import torch
 
 from checks import path_check
-from configuration import ROOT, OUT, PLAN, training_settings, check_training_sources
 from environment import read_data
 from training import load_policy, read_checkpoint, network
 from training.engine import configure
 from training.paths import rollout, rescore, CapExceeded
 
-TRAIN = OUT/'train'
-EVAL = OUT/'eval'
+OUT, PLAN = evaluation_plan()
+PATHS = PLAN['paths']
+TRAIN = OUT/PATHS['train']
+EVAL = OUT/PATHS['eval']
 OBS = ROOT/PLAN['observation']
 TRUTH = ROOT/'data/S4/truth/test.jsonl'
 SEEDS, ARMS = PLAN['seeds'], list(PLAN['arms'])
@@ -51,7 +58,11 @@ def cuda_seed(seed, rep):
 
 
 def checkpoint(seed, arm):
-    return TRAIN/str(seed)/arm/f'step{STEP:06d}.pt'
+    return fit_directory(TRAIN, PATHS, seed, arm) / PATHS['snapshot'].format(step=STEP)
+
+
+def eval_dir(seed, arm):
+    return fit_directory(EVAL, PATHS, seed, arm)
 
 
 def sha(path):
@@ -71,7 +82,7 @@ def protocol(seed, arm, device=DEVICE):
     if (sha(OBS),sha(TRUTH)) != (old['observation'],old['truth']):
         raise ValueError('Input mismatch')
     ck = checkpoint(seed, arm)
-    launch = ck.parent.parent/(arm+'.inputs.json')
+    launch = ck.parent.with_name(ck.parent.name + '.inputs.json')
     stamp = json.loads(launch.read_text())
     if json.loads((ck.parent/'sources.json').read_text())!=stamp:
         raise ValueError('Training provenance mismatch')
@@ -91,7 +102,8 @@ def protocol(seed, arm, device=DEVICE):
     model = network(expected)
     expected.update(initialized_from=None, parameters=sum(p.numel() for p in model.parameters()))
     d = read_checkpoint(ck)
-    if d['step'] != STEP or expected['steps'] != STEP or d['config'] != expected or recorded != expected:
+    if (d['step'] != STEP or expected['steps'] != STEP or d['config'] != recorded
+            or training_identity(recorded) != training_identity(expected)):
         raise ValueError(f'Checkpoint and registered configuration differ for {seed}/{arm}')
     model.load_state_dict(d['model'])
     if not EVAL_SPEC['paired_keys'] or DRAWS % BATCH:
@@ -158,7 +170,7 @@ def validate_marker(record, seed, arm, rep, digest, dst, device):
 
 
 def run_bank(seed, arm, rep, digest, device=DEVICE):
-    out = EVAL/str(seed)/arm
+    out = eval_dir(seed, arm)
     marker = out/'banks'/f'bank_{rep:02d}.json'
     dst = marker.with_suffix('.jsonl.gz')
     if marker.exists():
@@ -181,7 +193,6 @@ def run_bank(seed, arm, rep, digest, device=DEVICE):
         action_seed = cuda_seed(seed, rep)
         torch.cuda.manual_seed(action_seed)
     tmp = dst.with_suffix('.gz.partial')
-    progress = out/'progress'/f'{rep:02d}.json'
     start = time.time()
     sampled = 0.
     info = dict(seed=seed, arm=arm, checkpoint=digest, rep=rep, key=key(seed, rep), checked=0,
@@ -233,9 +244,6 @@ def run_bank(seed, arm, rep, digest, device=DEVICE):
                     row = dict(draw=draw, logw=logw, log_reward=p.log_reward, log_q=p.log_behavior,
                                jumps=p.size, events=e, batch_end_seconds=sampled)
                     print(json.dumps(row, separators=(',',':'), allow_nan=False), file=stream)
-                if (off+BATCH)%256 == 0 or off == 0:
-                    info.update(sample_seconds=sampled, seconds=time.time()-start)
-                    write(progress, info)
 
         top.sort(reverse=True)
         extra = [p for _,neg_i,p in top if not regular(-neg_i)]
@@ -245,10 +253,10 @@ def run_bank(seed, arm, rep, digest, device=DEVICE):
                     sha256=sha(tmp), seconds=time.time()-start, finished=time.time())
         validate_marker(info, seed, arm, rep, digest, tmp, device)
         tmp.replace(dst)
-        write(progress, info)
         write(marker, info)
         return info
     except BaseException as exc:
+        info.update(sample_seconds=sampled, seconds=time.time()-start)
         error = dict(error=repr(exc), info=info)
         if isinstance(exc, CapExceeded):
             error['details'] = exc.details
@@ -277,17 +285,18 @@ def evaluate(workers, pairs, limit=COUNT, device=DEVICE):
         specs = {}
         for seed,arm in dict.fromkeys(pairs):
             spec = protocol(seed, arm, device)
-            out = EVAL/str(seed)/arm
-            for name in ('banks','progress','failures'):
+            out = eval_dir(seed, arm)
+            for name in ('banks','failures'):
                 (out/name).mkdir(parents=True, exist_ok=True)
             lock = stack.enter_context(open(out/'sampler.lock','a'))
             fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
             path = out/'protocol.json'
-            if path.exists() and json.loads(path.read_text()) != spec:
-                raise ValueError(f'Protocol drift at {path}. Move previous evaluation outputs aside before changing settings.')
-            write(path, spec)
+            if path.exists():
+                if json.loads(path.read_text()) != spec:
+                    raise ValueError(f'Protocol drift at {path}. Move previous evaluation outputs aside before changing settings.')
+            else:
+                write(path, spec)
             specs[seed,arm] = spec
-            print(seed, arm, 'frozen model', spec['checkpoint'], 'workers', workers, 'start', time.ctime(), flush=True)
         if not specs:
             print('No complete checkpoints available', flush=True)
             return
@@ -296,10 +305,8 @@ def evaluate(workers, pairs, limit=COUNT, device=DEVICE):
             jobs = [pool.submit(run_bank,s,a,i,spec['checkpoint'],device)
                     for i in range(limit) for (s,a),spec in specs.items()]
             for job in as_completed(jobs):
-                a = job.result()
-                print(time.ctime(), a['seed'], a['arm'], 'bank', a['rep'], 'checked', a['checked'],
-                      'rescored', a['rescored'], 'seconds', round(a['seconds'],2), flush=True)
-        print('All requested banks verified', time.ctime(), flush=True)
+                job.result()
+        print(f'Verified {len(jobs)} banks', flush=True)
 
 
 if __name__ == '__main__':

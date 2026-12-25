@@ -1,6 +1,8 @@
 """Check the YAML, Slurm array, checkpoint recovery and GPU selection."""
 import json
 import os
+from pathlib import Path
+import site
 import subprocess
 import sys
 
@@ -9,21 +11,47 @@ import torch
 import yaml
 
 import sample
-from configuration import CONFIG, load_config, training_settings
+from configuration import CONFIG, load_config, prefer_conda_packages, training_settings
 from training.engine import configure
 
 
-def test_release_settings():
-    cfg = configure(training_settings(17))
-    assert cfg["variant"] == "B" and cfg["device"] == "cuda"
-    assert cfg["steps"] == cfg["decay_steps"] == 5000
-    assert (cfg["objective"], cfg["flow"], cfg["lam"], cfg["tb_weight"]) == ("SubTB", "shared", .99, 0.)
-    assert cfg["lr"] == .001 and cfg["flow_lr"] == .002 and cfg["clip"] == 10.
-    assert (cfg["batch"], cfg["capacity"], cfg["replay"]) == (8, 256, 2)
-    assert cfg["replay_mode"] == "high_weight" and cfg["replay_top_fraction"] == .10
-    assert sum(p.numel() for p in sample.network(cfg).parameters()) == 42383
-    assert training_settings(17, device="cpu")["device"] == "cpu"
-    assert training_settings(17)["device"] == "cuda"
+def test_conda_torch_precedes_user_install(tmp_path, monkeypatch):
+    user = str(tmp_path / "user-site")
+    packages = tmp_path / "env-site"
+    project = str(sample.ROOT)
+    original = [project, user, str(packages)]
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "path", original.copy())
+    monkeypatch.setattr(site, "getusersitepackages", lambda: user)
+    monkeypatch.setattr(site, "getsitepackages", lambda prefixes: [str(packages)])
+    (packages / "torch").mkdir(parents=True)
+    prefer_conda_packages()
+    assert sys.path == original
+    (tmp_path / "conda-meta").mkdir()
+    prefer_conda_packages()
+    assert sys.path == original
+    (packages / "torch/__init__.py").touch()
+    prefer_conda_packages()
+    prefer_conda_packages()
+    assert sys.path == [project, str(packages), user]
+
+
+def test_configured_settings():
+    config = load_config()
+    seed = config["seeds"][0]
+    cfg = configure(training_settings(seed))
+    assert cfg["variant"] == config["variant"]
+    assert cfg["seed"] == seed
+    assert all(cfg[key] == value for key, value in config["training"].items())
+    assert cfg["files"]["latest"] == config["paths"]["latest"]
+    assert sum(p.numel() for p in sample.network(cfg).parameters()) > 0
+    assert training_settings(seed, device="cpu")["device"] == "cpu"
+    assert training_settings(seed)["device"] == config["training"]["device"]
+
+
+def recovery_path(base):
+    settings = training_settings(sample.SEEDS[0], train_dir=base)
+    return Path(settings["out"]) / settings["files"]["latest"]
 
 
 def test_config_rejects_mistakes(tmp_path):
@@ -34,22 +62,42 @@ def test_config_rejects_mistakes(tmp_path):
     with pytest.raises(ValueError, match="lam"):
         load_config(path)
     for setting in [dict(lam=1.1), dict(replay_top_fraction=.001), dict(replay=8),
-                    dict(arm="G6"), dict(explore=1), dict(tb_weight=.01)]:
+                    dict(objective="invalid"), dict(explore=7), dict(tb_weight=.01),
+                    dict(flow="invalid"), dict(accum=0), dict(decay_steps=0),
+                    dict(min_lr_ratio=1.1), dict(objective="VI", replay=1)]:
         with pytest.raises(ValueError):
-            configure(dict(training_settings(17), **setting))
+            configure(dict(training_settings(sample.SEEDS[0]), **setting))
 
 
-def test_slurm_array():
+def test_slurm_array(tmp_path):
+    from unittest.mock import patch
+    import submit_train
+
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg.pop("seed", None)
+    cfg.update(seeds=[91, 3], all_seeds=True)
+    path = tmp_path / "array config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    options = ["--config", str(path), "--device", "cpu"]
+    with patch("submit_train.subprocess.run") as submit:
+        submit_train.main(options)
+        submit.assert_called_once_with(
+            ["sbatch", "--parsable", "--array=0-1", "train.sbatch", *options],
+            cwd=sample.ROOT, check=True)
+
     script = sample.ROOT / "train.sbatch"
-    assert f"#SBATCH --array=0-{len(sample.SEEDS)-1}\n" in script.read_text()
+    assert "#SBATCH --array" not in script.read_text()
     env = dict(os.environ, SLURM_SUBMIT_DIR=str(sample.ROOT))
-    for task, seed in enumerate(sample.SEEDS):
+    env.pop("SLURM_ARRAY_TASK_ID", None)
+    command = ["bash", str(script), *options, "--dry-run"]
+    fits = json.loads(subprocess.check_output(command, env=env, text=True))
+    assert [fit["seed"] for fit in fits] == cfg["seeds"]
+    for task, seed in enumerate(cfg["seeds"]):
         env["SLURM_ARRAY_TASK_ID"] = str(task)
-        args = subprocess.check_output(["bash", str(script), "--dry-run"], env=env, text=True)
-        settings = json.loads(args)
-        assert (settings["seed"], settings["device"], settings["steps"]) == (seed, "cuda", 5000)
-    env["SLURM_ARRAY_TASK_ID"] = str(len(sample.SEEDS))
-    run = subprocess.run(["bash", str(script), "--dry-run"], env=env, capture_output=True, text=True)
+        settings = json.loads(subprocess.check_output(command, env=env, text=True))
+        assert (settings["seed"], settings["device"]) == (seed, "cpu")
+    env["SLURM_ARRAY_TASK_ID"] = str(len(cfg["seeds"]))
+    run = subprocess.run(command, env=env, capture_output=True, text=True)
     assert run.returncode != 0 and "invalid choice" in run.stderr
 
 
@@ -60,26 +108,27 @@ def test_frozen_inputs():
 
 
 def test_cpu_resume_and_replay(tmp_path):
-    cmd = [sys.executable, '-B', 'fit.py', '--seed', '17', '--device', 'cpu',
+    cmd = [sys.executable, '-B', 'fit.py', '--seed-index', '0', '--device', 'cpu',
            '--test-dir', str(tmp_path), '--stop']
     for step in (32, 33):
         subprocess.run(cmd + [str(step)], cwd=sample.ROOT, check=True)
-    saved = sample.read_checkpoint(tmp_path / '17/B/latest.pt')
+    saved = sample.read_checkpoint(recovery_path(tmp_path))
     rows = saved['history']
-    assert saved['step'] == len(rows) == 33
+    assert saved['step'] == 33
+    assert [row['step'] for row in rows] == [25, 32, 33]
     assert saved['scheduler']['last_epoch'] == 33
     assert saved['config']['decay_steps'] == 5000
-    assert all((r['fresh'], r['replayed']) == (8, 0) for r in rows[:32])
+    assert all((r['fresh'], r['replayed']) == (8, 0) for r in rows[:-1])
     assert (rows[-1]['fresh'], rows[-1]['replayed']) == (6, 2)
     assert len(saved['replay']['items']) == 256
     assert rows[-1]['lr'] == pytest.approx(.0009999090447900235)
 
 
 def test_cuda_launch(tmp_path):
-    cmd = [sys.executable, '-B', 'fit.py', '--seed', '17', '--device', 'cuda',
+    cmd = [sys.executable, '-B', 'fit.py', '--seed-index', '0', '--device', 'cuda',
            '--test-dir', str(tmp_path), '--stop']
     run = subprocess.run(cmd + ['1'], cwd=sample.ROOT, capture_output=True, text=True)
-    ck = tmp_path / '17/B/latest.pt'
+    ck = recovery_path(tmp_path)
     if not torch.cuda.is_available():
         assert run.returncode and 'CUDA requested but unavailable' in run.stderr
         assert not ck.exists()
