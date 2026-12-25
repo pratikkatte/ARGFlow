@@ -1,0 +1,193 @@
+{
+  "checkpoint": "aac78791f20f28913853f4d192cbd4bee66023f111e50c257a3eabd182240040",
+  "observation": "afded58c4020523cd89172d9e3ef6944c37aa3abb287f7be1b86d466348d5b4d",
+  "truth": "8ab0593a2cdf8fc0735d8860c535329c3d44855f9c4823346fbee95df9d6920d",
+  "model": {
+    "arm": "G2",
+    "data": "data/S4/test.jsonl",
+    "out": "results/main",
+    "steps": 5000,
+    "seed": 7,
+    "width": 32,
+    "depth": 2,
+    "device": "cpu",
+    "threads": 1,
+    "amp": false,
+    "flow_prior": true,
+    "mutation_base": "unit",
+    "pair_features": true,
+    "batch": 8,
+    "accum": 1,
+    "lr": 0.001,
+    "flow_lr": 0.002,
+    "clip": 10.0,
+    "lam": 0.9,
+    "tb_weight": 0.25,
+    "chunk": 64,
+    "save_every": 25,
+    "cap": 10000,
+    "explore": 0,
+    "replay": 0,
+    "capacity": 1024,
+    "replay_mode": "diverse",
+    "curriculum": 0,
+    "log_every": 25,
+    "wandb": false,
+    "hybrid_flow": "separate",
+    "split_scale": 1.0,
+    "decay_steps": 5000,
+    "objective": "SubTB",
+    "flow": "shared",
+    "initialized_from": null,
+    "parameters": 42383
+  },
+  "torch": "2.8.0",
+  "numpy": "2.0.2",
+  "engines": {
+    "biology.py": "e2a877a3c4c4a61b28012a960cf9cfa5b4a30e8c116cd35ec63bb93f3f5de67d",
+    "checks.py": "090c486a858da972fdc5d0b17633c80a9bf200b1860f4c1472101c558dad4a82",
+    "importance.py": "dda4c400ebbb94113f8a27f8012d542f6af9d74253ca6004684709ac17859b04",
+    "training/paths.py": "e24c4fd25c08f42063a4b2695c6e1b76722faad847855003c835c00b169bfe38",
+    "policy/features.py": "cfafbc3837a028929e2455b5930627e7eb0a42e1de10108c6cc98d534e1d5786",
+    "policy/__init__.py": "01e36528f92a8002f47d5be0b370c190a68f2306d2268591d85cf48158de6ef5",
+    "likelihood/history.py": "5b51e0abcf4204ec92057ef3c8fc151d86012a7135cd3be9266b74e9947ba466",
+    "environment/__init__.py": "c5ad57f0a541c4d1e96ba77dfd7c7fd88d63687cdea5fb474538001af3198112",
+    "simulation/hudson.py": "d9c26e79325cd92c323f0115c4dadc5a702f40e0b34d7660a44f001f9b1d8cd1",
+    "evaluation/calibration.py": "acd050ebbbdb9a0079db301b70f80dfcce4b7c63242b44a8fa03ac9081fda57c",
+    "sample.py": "e740091442d51650ca301435d65e3075a467d0f1cb2bf14e3b8007c29c9a3f4d",
+    "training/__init__.py": "133f6c543686c1da2e7ab2ecbdc95213e535e77358f9e6a0c2726124155c1366",
+    "evaluation/audit.py": "f7d446ff945658848891aec9673adc3aac33335e0cda9be4913bd16855ddbd38"
+  },
+  "keys": [
+    [
+      561208,
+      7,
+      5000,
+      0
+    ],
+    [
+      561208,
+      7,
+      5000,
+      1
+    ],
+    [
+      561208,
+      7,
+      5000,
+      2
+    ],
+    [
+      561208,
+      7,
+      5000,
+      3
+    ],
+    [
+      561208,
+      7,
+      5000,
+      4
+    ],
+    [
+      561208,
+      7,
+      5000,
+      5
+    ],
+    [
+      561208,
+      7,
+      5000,
+      6
+    ],
+    [
+      561208,
+      7,
+      5000,
+      7
+    ],
+    [
+      561208,
+      7,
+      5000,
+      8
+    ],
+    [
+      561208,
+      7,
+      5000,
+      9
+    ],
+    [
+      561208,
+      7,
+      5000,
+      10
+    ],
+    [
+      561208,
+      7,
+      5000,
+      11
+    ],
+    [
+      561208,
+      7,
+      5000,
+      12
+    ],
+    [
+      561208,
+      7,
+      5000,
+      13
+    ],
+    [
+      561208,
+      7,
+      5000,
+      14
+    ],
+    [
+      561208,
+      7,
+      5000,
+      15
+    ],
+    [
+      561208,
+      7,
+      5000,
+      16
+    ],
+    [
+      561208,
+      7,
+      5000,
+      17
+    ],
+    [
+      561208,
+      7,
+      5000,
+      18
+    ],
+    [
+      561208,
+      7,
+      5000,
+      19
+    ]
+  ],
+  "prefixes": [
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384
+  ],
+  "batch": 32,
+  "cap": 10000
+}

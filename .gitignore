@@ -1,0 +1,16 @@
+/results/
+/smoke/
+*.log
+*.out
+*.err
+*.pt
+*.pth
+*.npz
+*.gz
+*.zip
+*.lock
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+.DS_Store
