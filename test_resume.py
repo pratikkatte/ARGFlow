@@ -52,6 +52,7 @@ def initial_run(tmp_path_factory):
     shutil.copy2(ROOT / "data/S4/test.jsonl", work / "data/S4")
     cfg = yaml.safe_load((work / "config.yaml").read_text())
     cfg.update(output_dir="outputs", run=None)
+    cfg["training"]["batch"] = 8
     cfg["paths"] = LEGACY_FILES.copy()
     (work / "config.yaml").write_text(yaml.safe_dump(cfg))
     launch(work, 1)

@@ -130,10 +130,12 @@ class Policy(nn.Module):
         # of magnitude. Normalize only outside neural autocast, in FP64.
         state, kind, _, _ = p.candidate.unbind(1)
         idx, bid, slot = p.action.unbind(1)
+        event_prior = p.event_prior
         if self.split_scale != 1.:
-            # Only the proposal event odds change. Full hazard and K are untouched.
-            p.event_prior[:,1] += math.log(self.split_scale)
-        p_event = (event.double()+p.event_prior).log_softmax(1)
+            # Packed inputs share storage and must stay immutable for backward.
+            event_prior = event_prior.clone()
+            event_prior[:,1] += math.log(self.split_scale)
+        p_event = (event.double()+event_prior).log_softmax(1)
         p_choice = _group_normalize(choice.double()+p.cand_prior, 3*state+kind, 3*len(states))
         # C and M have one dummy bin, with log probability exactly zero.
         p_bin = _group_normalize(bins[idx, bid].double()+p.bin_prior, idx, len(choice))

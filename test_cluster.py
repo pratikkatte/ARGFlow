@@ -61,12 +61,13 @@ def test_config_rejects_mistakes(tmp_path):
     path.write_text(yaml.safe_dump(bad))
     with pytest.raises(ValueError, match="lam"):
         load_config(path)
+    settings = dict(training_settings(sample.SEEDS[0]), batch=8, replay=2, explore=0)
     for setting in [dict(lam=1.1), dict(replay_top_fraction=.001), dict(replay=8),
                     dict(objective="invalid"), dict(explore=7), dict(tb_weight=.01),
                     dict(flow="invalid"), dict(accum=0), dict(decay_steps=0),
                     dict(min_lr_ratio=1.1), dict(objective="VI", replay=1)]:
         with pytest.raises(ValueError):
-            configure(dict(training_settings(sample.SEEDS[0]), **setting))
+            configure(dict(settings, **setting))
 
 
 def test_slurm_array(tmp_path):
@@ -108,8 +109,13 @@ def test_frozen_inputs():
 
 
 def test_cpu_resume_and_replay(tmp_path):
+    # Fill the replay buffer at update 32, just before resuming.
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg["training"].update(batch=8, accum=1, capacity=256, replay=2, explore=0, replay_mode="high_weight")
+    path = tmp_path / "replay.yaml"
+    path.write_text(yaml.safe_dump(cfg))
     cmd = [sys.executable, '-B', 'fit.py', '--seed-index', '0', '--device', 'cpu',
-           '--test-dir', str(tmp_path), '--stop']
+           '--config', str(path), '--test-dir', str(tmp_path), '--stop']
     for step in (32, 33):
         subprocess.run(cmd + [str(step)], cwd=sample.ROOT, check=True)
     saved = sample.read_checkpoint(recovery_path(tmp_path))

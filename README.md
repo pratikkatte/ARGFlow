@@ -45,6 +45,16 @@ The default file is beside `fit.py`. A relative `--config` path starts in the di
 
 See [config.yaml](config.yaml) for model width, depth, feature switches, learning rates, replay ranking, and logging. The optional `evaluation` section is used only by the S4 benchmark. Training accepts other observation files and never needs simulated truth.
 
+### CUDA execution and memory
+
+At each trajectory depth, the CPU packs the active states and a compact list of eligible candidates. One pinned transfer sends the feature batch to CUDA. The GPU expands breakpoint bins, scores the menu and draws an independent action for each active policy path. The sampled columns and log probabilities return together so the CPU can select exact links and update the sparse lineages.
+
+CUDA training keeps the gradients connected to the scores from the current rollout. It reconstructs the paths to check action indices and rewards, then gathers the selected scores directly. States without saved scores use the usual rescoring path with `training.chunk` states per call. The replay buffer and saved checkpoints contain no computation graphs.
+
+Before each depth, training checks the memory PyTorch has allocated on the device. Once it reaches 1 GiB or one eighth of device memory, whichever is smaller, that depth uses ordinary sampling and chunked rescoring. This is a soft threshold. One large forward pass, backward computation and other allocations can take peak usage above it. CPU training and independent inference audits always rescore from the recorded paths.
+
+Training source hashes change when the rollout or policy code changes. If the output directory already contains an earlier fit, use a new run name, for example `ARGFLOW_RUN=gpu-v1 python fit.py`. Use the same run name for subsequent training and evaluation commands.
+
 ## Checkpoints and results
 
 Use `output_dir` for the root and `paths` for subdirectories and filenames. The local `results` symlink redirects writes to its target and stays out of Git. Check the destination with `readlink -f results`.

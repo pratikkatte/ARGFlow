@@ -10,6 +10,7 @@ import torch
 
 import sample
 from configuration import load_config
+from fit import training_sources
 
 
 def test_streams_and_audit_plan():
@@ -30,7 +31,7 @@ def test_streams_and_audit_plan():
 
 
 def test_menu_checks():
-    states = [SimpleNamespace(menu=[1]), SimpleNamespace(menu=[1,2])]
+    states = [SimpleNamespace(menu_size=1), SimpleNamespace(menu_size=2)]
     assert sample.menu_valid((states,), (torch.tensor([[1.,0.],[.3,.7]],dtype=torch.double).log(),))
     for invalid in ([[1.,0.],[1.,0.]], [[1.,1.],[.3,.7]], [[1.,0.],[.3,.6]]):
         assert not sample.menu_valid((states,), (torch.tensor(invalid,dtype=torch.double).log(),))
@@ -50,9 +51,9 @@ def test_final_checkpoint_protocol_with_tuned_width(monkeypatch, tmp_path):
     ck.parent.mkdir(parents=True, exist_ok=True)
     (ck.parent/'config.json').write_text(json.dumps(expected))
     # A completed fit can retain the previous loader and YAML provenance.
-    sources = {'config.yaml': 'a' * 64,
-               'configuration.py': 'e09b4ff2fe8c10234bf7204820092ff508b54a0aa95c15c265006be790716b9a',
-               'policy/__init__.py': sample.sha(sample.ROOT/'policy/__init__.py')}
+    monkeypatch.chdir(sample.ROOT)
+    sources = training_sources(settings, 'a' * 64)
+    sources['configuration.py'] = 'e09b4ff2fe8c10234bf7204820092ff508b54a0aa95c15c265006be790716b9a'
     (ck.parent/'sources.json').write_text(json.dumps(sources))
     ck.parent.with_name(ck.parent.name + '.inputs.json').write_text(json.dumps(sources))
     payload = dict(step=sample.STEP, model=net.state_dict(), config=expected)

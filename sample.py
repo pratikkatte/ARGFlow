@@ -129,10 +129,11 @@ def setup(device):
 def menu_valid(inputs, output):
     """Keep the support check on the policy device until the rollout ends."""
     rows = output[0].detach()
-    sizes = [len(s.menu) for s in inputs[0]]
+    sizes = [s.menu_size for s in inputs[0]]
     if rows.shape != (len(sizes), max(sizes)) or min(sizes) == 0:
         raise ArithmeticError('Invalid menu dimensions')
-    valid = torch.arange(rows.shape[1], device=rows.device) < rows.new_tensor(sizes, dtype=torch.long)[:,None]
+    lengths = torch.tensor(sizes, dtype=torch.long).to(rows.device, non_blocking=True)
+    valid = torch.arange(rows.shape[1], device=rows.device) < lengths[:, None]
     return ((torch.isfinite(rows) == valid).all()
             & ((rows.exp().sum(1) - 1.).abs() <= 1.e-10).all())
 

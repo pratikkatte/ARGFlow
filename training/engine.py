@@ -11,7 +11,7 @@ from configuration import LOG_SETTINGS, configure, normalize_checkpoint
 from environment import read_data
 from gfn.objectives import objective
 from training import network,read_checkpoint
-from training.paths import rollout,rescore,CapExceeded
+from training.paths import rollout,rescore,CapExceeded,RolloutScores
 from training.replay import Replay
 
 
@@ -167,13 +167,16 @@ def train(options,resume=None,stop=None):
                 reused = replay.draw(cfg['replay'], rng)
                 replayed += len(reused)
                 chosen = [observations[j] for j in rng.integers(len(dataset), size=cfg['batch']-len(reused))]
+                scores = RolloutScores(device) if gpu else None
                 try:
-                    paths = rollout(model, chosen, rng, cfg['cap'], cfg['mutation_base'], cfg['explore'])
+                    paths = rollout(model, chosen, rng, cfg['cap'], cfg['mutation_base'], cfg['explore'],
+                                    scores=scores)
                 except CapExceeded as exc:
                     (out / 'failure.json').write_text(json.dumps(dict(step=it, **exc.details)))
                     raise
                 fresh.extend(paths)
-                q, k, v, mask, groups, _ = rescore(model, paths + reused, chunk=cfg['chunk'])
+                q, k, v, mask, groups, _ = rescore(model, paths + reused, chunk=cfg['chunk'], scores=scores)
+                del scores
                 # Only fresh policy draws have comparable behavior scores.
                 n_policy = len(paths) - cfg['explore']
                 if n_policy:

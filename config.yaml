@@ -1,5 +1,5 @@
 # Edit the seed list here. Each seed gets a separate fit.
-seeds: [0]
+seeds: [1]
 all_seeds: true                 # false runs just the first listed seed
 observation: data/S4/test.jsonl
 
@@ -38,7 +38,7 @@ training:
   min_lr_ratio: 0.1             # Fraction of the initial rates at the end of decay
   clip: 10.0
 
-  batch: 8                      # Paths per microbatch, including replay
+  batch: 128                      # Paths per microbatch, including replay
   accum: 1                      # Microbatches per optimizer update
   explore: 0                    # Fresh paths drawn from the base proposal
   replay: 2                     # Set to 0 to disable replay

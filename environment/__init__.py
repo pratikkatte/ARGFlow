@@ -1,6 +1,6 @@
 """Sparse Hudson CwR. Integer links, continuous labelled SNP positions, time in 2Ne."""
 from dataclasses import dataclass, asdict
-from functools import cached_property
+from functools import cached_property, lru_cache
 from bisect import bisect_left
 from itertools import combinations
 from typing import Tuple
@@ -93,6 +93,23 @@ class Action:
     @property
     def size(self):
         return self.stop-self.j if self.kind == 'R' and self.stop != -1 else 1
+
+
+# Share immutable actions across states without retaining observations or histories.
+@lru_cache(maxsize=4096)
+def _coalescence(i,j):
+    return Action('C',i,j)
+
+
+@lru_cache(maxsize=4096)
+def _mutation(i):
+    return Action('M',i)
+
+
+@lru_cache(maxsize=4096)
+def _split_bins(i,first,links):
+    k=min(links,8)
+    return tuple(Action('R',i,first+j*links//k,first+(j+1)*links//k) for j in range(k))
 
 
 def join(x,y):
@@ -192,51 +209,110 @@ class State:
         return not (self.pending & ((x.inside & y.outside)|(y.inside & x.outside)))
 
     @cached_property
+    def coalescences(self):
+        if self.terminal: return ()
+        return tuple(_coalescence(i,j) for i,j in combinations(range(len(self.lineages)),2)
+                     if self.compatible(i,j))
+
+    @cached_property
+    def splits(self):
+        """Lineage indices and bin counts in menu order."""
+        if self.terminal or not self.obs.rho: return ()
+        return tuple((i,min(x.links,8)) for i,x in enumerate(self.material) if x.links)
+
+    def _bins(self,i):
+        x=self.material[i]
+        return _split_bins(i,x.segments[0][0]+1,x.links)
+
+    @property
+    def menu_size(self):
+        return len(self.coalescences)+sum(count for _,count in self.splits)+len(self.eligible)
+
+    @cached_property
     def menu(self):
         if self.terminal: return ()
-        out=[Action('C',i,j) for i,j in combinations(range(len(self.lineages)),2)
-             if self.compatible(i,j)]
-        if self.obs.rho:
-            for i,x in enumerate(self.material):
-                first=x.segments[0][0]+1
-                k=min(x.links,8)
-                for j in range(k):
-                    out.append(Action('R',i,first+j*x.links//k,first+(j+1)*x.links//k))
-        out.extend(Action('M',i) for i in self.eligible)
+        out=list(self.coalescences)
+        for i,_ in self.splits:
+            out.extend(self._bins(i))
+        out.extend(_mutation(i) for i in self.eligible)
         if not out: raise ValueError('Zero support state')
         return tuple(out)
 
-    @cached_property
-    def _indices(self):
-        return {a:i for i,a in enumerate(self.menu)}
-
     def drop_candidates(self):
         """Release reproducible transient caches without changing the state."""
-        self.__dict__.pop('_indices',None)
         self.__dict__.pop('menu',None)
+        self.__dict__.pop('coalescences',None)
+        self.__dict__.pop('splits',None)
+
+    def action_at(self,col):
+        """Decode one sampled column without expanding every split bin."""
+        if col<0 or 'menu' in self.__dict__: return self.menu[col]
+        if col < len(self.coalescences): return self.coalescences[col]
+        col-=len(self.coalescences)
+        for i,count in self.splits:
+            if col<count: return self._bins(i)[col]
+            col-=count
+        return _mutation(self.eligible[col])
+
+    def _link_span(self,a):
+        if not isinstance(a.j,int): raise ValueError('Link must be an integer')
+        x=self.material[a.i]
+        first=x.segments[0][0]+1
+        if not first<=a.j<first+x.links: raise ValueError('Link outside span')
+        return first,x.links
+
+    def _validate(self,a):
+        """Check a selected jump without enumerating unrelated menu entries."""
+        i,j=a.i,a.j
+        if type(a) is not Action or not isinstance(i,int) or not isinstance(j,int):
+            # Preserve menu lookup semantics for external numeric types.
+            self.index(a)
+            return
+        if not self.terminal:
+            if a.kind=='M':
+                if j==a.stop==-1 and i in self.eligible: return
+            elif a.kind=='C':
+                if a.stop==-1 and 0<=i<j<len(self.lineages) and self.compatible(i,j): return
+            elif a.kind=='R' and self.obs.rho and 0<=i<len(self.lineages):
+                first,links=self._link_span(a)
+                if a.stop==-1 or a in _split_bins(i,first,links): return
+        raise ValueError(f'Unsupported action {a}')
+
+    def selection(self,a):
+        """Menu column and width of a replayed action or exact link."""
+        try:
+            if a.kind=='C':
+                return self.coalescences.index(a),1
+            offset=len(self.coalescences)
+            for i,count in self.splits:
+                if a.kind=='R' and i==a.i:
+                    bins=self._bins(i)
+                    if a.stop==-1:
+                        first,links=self._link_span(a)
+                        bid=((a.j-first+1)*count-1)//links
+                    else:
+                        bid=bins.index(a)
+                    return offset+bid,bins[bid].size
+                offset+=count
+            if a.kind=='M' and a==_mutation(a.i) and not self.terminal:
+                return offset+self.eligible.index(a.i),1
+        except ValueError:
+            pass
+        raise ValueError(f'Unsupported action {a}')
 
     def index(self,a):
-        if a.kind=='R' and a.stop==-1 and 0<=a.i<len(self.lineages):
-            if not isinstance(a.j,int): raise ValueError('Link must be an integer')
-            x=self.material[a.i]
-            first=x.segments[0][0]+1
-            if not first<=a.j<first+x.links: raise ValueError('Link outside span')
-            k=min(x.links,8)
-            t=((a.j-first+1)*k-1)//x.links
-            a=Action('R',a.i,first+t*x.links//k,first+(t+1)*x.links//k)
-        if a not in self._indices: raise ValueError(f'Unsupported action {a}')
-        return self._indices[a]
+        return self.selection(a)[0]
 
     def rate_of(self,a):
         return 1. if a.kind=='C' else self.obs.rho if a.kind=='R' else self.obs.kappa
 
     def log_weight(self,a):
         """Integrated mass of one specified jump, never a sum over a bin."""
-        self.index(a)
+        self._validate(a)
         return math.log(self.rate_of(a))-math.log(self.rate)
 
     def step(self,a):
-        self.index(a)
+        self._validate(a)
         x=self.lineages
         i,j=a.i,a.j
         if a.kind=='M':

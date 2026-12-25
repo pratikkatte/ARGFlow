@@ -15,7 +15,6 @@ N_GLOBAL = 21
 N_LINE = 8
 N_TOKEN = 18
 N_EXTRA = 9
-KINDS = {"C": 0, "R": 1, "M": 2}
 
 
 @lru_cache(maxsize=256)
@@ -64,9 +63,13 @@ def _static(o, segs):
             np.asarray(site_ids, np.int64), shape)
 
 
+# A depth with 128 paths can touch more than 512 live lineages. Reserve
+# more entries for small spans without multiplying the large-token cache.
+_small_static = lru_cache(maxsize=4096)(_static)
 _cached_static = lru_cache(maxsize=512)(_static)
 
 
+@lru_cache(maxsize=8192)
 def _overlap(a, b, full, length):
     """Symmetric intersection, local completion and separation features."""
     i = j = area = done = pieces = 0
@@ -106,14 +109,43 @@ class Packed:
     max_menu: int
 
 
+def _upload(arrays, device):
+    """Transfer a ragged batch in one copy. Align every field for 64-bit views."""
+    if torch.device(device).type != 'cuda':
+        return [torch.from_numpy(a).to(device) for a in arrays]
+    sizes = [(a.nbytes + 7) // 8 * 8 for a in arrays]
+    host = torch.empty(sum(sizes), dtype=torch.uint8, pin_memory=True)
+    buffer = host.numpy()
+    offset = 0
+    for a, size in zip(arrays, sizes):
+        buffer[offset:offset+a.nbytes] = a.reshape(-1).view(np.uint8)
+        offset += size
+    fields = host.to(device, non_blocking=True).split(sizes)
+    return [x[:a.nbytes].view(torch.from_numpy(a).dtype).view(a.shape)
+            for x, a in zip(fields, arrays)]
+
+
+def _expand_bins(layout, n_actions):
+    """Expand one row per candidate into menu indices on the policy device."""
+    count, start, slot, links = layout.unbind(1)
+    idx = torch.repeat_interleave(count, output_size=n_actions)
+    bid = torch.arange(n_actions, device=idx.device) - start[idx]
+    # Divide first so multiplying by the bin number cannot overflow on long spans.
+    n, length = count[idx], links[idx]
+    base, remainder = length // n, length % n
+    widths = base + (bid+1)*remainder // n - bid*remainder // n
+    return torch.stack((idx, bid, slot[idx]+bid), 1), widths.double().log()
+
+
 def pack(states, device, pair_features=True, mutation_base="unit"):
     """Pack only visited live states. Flattening follows each state's menu order."""
     if not states or any(s.terminal for s in states):
         raise ValueError("Expected a nonempty batch of nonterminal states")
     max_lines = max(len(s.lineages) for s in states)
-    max_menu = max(len(s.menu) for s in states)
+    max_menu = 0
     gs, lines, tokens, owner, weights, slots, nls = [], [], [], [], [], [], []
-    extra, candidates, events, cand_prior, actions, bin_prior, flow = [], [], [], [], [], [], []
+    extra, candidates, events, cand_prior, flow = [], [], [], [], []
+    spans, menu_sizes = [], []
     zeros = (0.,) * N_EXTRA
     pending_bytes, offsets, sites = bytearray(), [], []
     for b, s in enumerate(states):
@@ -134,7 +166,8 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
             initial = initial and len(segs) == 1 and segs[0][0] == 0 and segs[0][1] == L and _count(segs[0][2]) == 1
             index = line_base+i
             slots.append(b*max_lines+i)
-            loader = _cached_static if m+len(segs) <= 4096 else _static
+            size = m + len(segs)
+            loader = _small_static if size <= 64 else _cached_static if size <= 4096 else _static
             token, weight, ids, shape = loader(o, segs)
             tokens.append(token)
             weights.append(weight)
@@ -146,47 +179,38 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
             for j in bits(present):
                 presenters[j] = index
             lines.append(shape + (math.log1p(active), math.log1p(_count(present))))
-        # One entry for a coalescent pair, a splitting lineage, or an eligible
-        # SNP. The final choice for a split indexes bins within the lineage.
-        R = {}
-        total = [0., 0., 0.]
+        # The bin layout is compact even when every lineage has eight links
+        # or more. Keep the same C, R, M order as State.menu.
+        total = [float(len(s.coalescences)), 0., 0.]
+        menu_size = len(s.coalescences) + len(eligible)
+        for a in s.coalescences:
+            candidates.append((b, 0, line_base+a.i, line_base+a.j))
+            spans.append(1)
+            cand_prior.append(0.)
+            extra.append(_overlap(s.lineages[a.i], s.lineages[a.j], full, L)
+                         if pair_features else zeros)
+        for i, n_bins in s.splits:
+            links = s.material[i].links
+            mass = o.rho * links
+            candidates.append((b, 1, line_base+i, line_base+i))
+            spans.append(links)
+            menu_size += n_bins
+            cand_prior.append(math.log(mass))
+            total[1] += mass
+            extra.append((links/L, math.log1p(links)) + (0.,)*7)
         mut_rate = 1. if mutation_base == "unit" else o.kappa
-        for off, a in enumerate(s.menu):
-            kind = KINDS[a.kind]
-            idx = len(candidates)
-            bin_id = 0
-            width = 1
-            if kind == 0:
-                i, j = line_base+a.i, line_base+a.j
-                f = _overlap(s.lineages[a.i], s.lineages[a.j], full, L) if pair_features else zeros
-                mass = 1.
-            elif kind == 1:
-                width = a.stop-a.j
-                if a.i in R:
-                    idx, bin_id = R[a.i]
-                else:
-                    i = j = line_base+a.i
-                    segs = s.lineages[a.i]
-                    links = segs[-1][1]-segs[0][0]-1
-                    f = (links/L, math.log1p(links)) + (0.,)*7
-                    mass = o.rho * links
-                if bin_id >= 8 or width <= 0:
-                    raise ValueError("Expected 1 to 8 positive-width bins per lineage")
-                R[a.i] = idx, bin_id+1
-            else:
-                i = j = presenters[a.i]
-                count, _, _, near = data[a.i]
-                f = (count/n, *near, 0., 0., 0.)
-                mass = mut_rate
-            if idx == len(candidates):
-                candidates.append((b, kind, i, j))
-                cand_prior.append(math.log(mass))
-                extra.append(f)
-                total[kind] += mass
-            actions.append((idx, bin_id, b*max_menu+off))
-            bin_prior.append(math.log(width))
-        if not s.menu:
+        for site in eligible:
+            count, _, _, near = data[site]
+            i = presenters[site]
+            candidates.append((b, 2, i, i))
+            spans.append(1)
+            cand_prior.append(math.log(mut_rate))
+            total[2] += mut_rate
+            extra.append((count/n, *near, 0., 0., 0.))
+        if not menu_size:
             raise ValueError("No feasible action for a nonterminal state")
+        max_menu = max(max_menu, menu_size)
+        menu_sizes.append(menu_size)
         events.append(tuple(math.log(x) if x else -math.inf for x in total))
         gs.append((math.log(n), math.log1p(m), math.log(L)/10.,
                    math.log(o.ne)/10., math.log1p(o.mu*1.e8)/10., math.log1p(o.r*1.e8)/10.,
@@ -204,13 +228,16 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
     weights = np.concatenate(weights)
     flags = np.unpackbits(np.frombuffer(pending_bytes, dtype=np.uint8), bitorder='little')
     tokens[:, 10] = flags[np.concatenate(sites)+np.asarray(offsets)[owner]]
-    # Copy once per packed field, never once per candidate or lineage.
-    def t(values, dtype=torch.float32):
-        return torch.as_tensor(values, dtype=dtype).to(device, non_blocking=True)
-
-    return Packed(t(gs), t(lines), t(tokens), t(owner, torch.long), t(weights),
-                  t(slots, torch.long), t(nls, torch.long), t(extra),
-                  t(candidates, torch.long), t(events, torch.float64),
-                  t(cand_prior, torch.float64), t(actions, torch.long),
-                  t(bin_prior, torch.float64), t(flow, torch.float64),
-                  max_lines, max_menu)
+    candidates = np.asarray(candidates, np.int64)
+    spans = np.asarray(spans, np.int64)
+    counts = np.minimum(spans, 8)
+    starts = counts.cumsum() - counts
+    padding = np.arange(len(states)) * max_menu - (np.cumsum(menu_sizes) - menu_sizes)
+    layout = np.column_stack((counts, starts, starts + padding[candidates[:, 0]], spans))
+    *inputs, flow, layout = _upload([
+        np.asarray(gs, np.float32), np.asarray(lines, np.float32), tokens, owner, weights,
+        np.asarray(slots, np.int64), np.asarray(nls, np.int64), np.asarray(extra, np.float32),
+        candidates, np.asarray(events, np.float64), np.asarray(cand_prior, np.float64),
+        np.asarray(flow, np.float64), layout], device)
+    actions, bin_prior = _expand_bins(layout, sum(menu_sizes))
+    return Packed(*inputs, actions, bin_prior, flow, max_lines, max_menu)

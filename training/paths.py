@@ -19,8 +19,39 @@ def base_logp(s,mode):
     return np.log(h)-math.log(h.sum())
 
 
+class RolloutScores:
+    """Differentiable policy rows for one CUDA training microbatch only.
+
+    Keep the forward graph while the CUDA allocator is below a soft limit.
+    Replay, exploration and uncached states still use chunked rescoring.
+    """
+    def __init__(self, device, limit=None):
+        self.device = device
+        if limit is None:
+            total = torch.cuda.get_device_properties(device).total_memory
+            limit = min(1 << 30, total // 8)
+        self.limit = limit
+        self.index = {}
+        self.menus = []
+        self.values = []
+        self.n_actions = self.n_states = 0
+
+    def evaluate(self, model, states):
+        if torch.cuda.memory_allocated(self.device) >= self.limit:
+            return model(states)[0]
+        with torch.enable_grad():
+            lp, v = model(states)
+            self.menus.append(lp.flatten())
+            self.values.append(v)
+        for row, state in enumerate(states):
+            self.index[state] = (self.n_actions + row * lp.shape[1], self.n_states + row)
+        self.n_actions += lp.numel()
+        self.n_states += len(states)
+        return lp.detach()
+
+
 @torch.no_grad()
-def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0):
+def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=None):
     """One batched neural call per active depth. Cache only within this rollout."""
     states=[State.initial(o) for o in observations]
     actions=[[] for _ in states]
@@ -33,14 +64,20 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0):
     is_prior=[model is None or i>=len(states)-explore for i in active]
     for _ in range(cap):
         if not active: break
-        network=list(dict.fromkeys(states[i] for i in active if not is_prior[i] and states[i] not in cache))
+        ids=[i for i in active if not is_prior[i]]
+        network=list(dict.fromkeys(states[i] for i in ids if states[i] not in cache))
         if network:
-            lp,_=model(network)
+            if scores is not None:
+                lp=scores.evaluate(model,network)
+            else:
+                lp,_=model(network)
             if device.type=='cuda':
                 # One host transfer per depth for action choice and the sampled mass.
-                idx={s:k for k,s in enumerate(network)}
-                ids=[i for i in active if not is_prior[i]]
-                rows=lp[torch.tensor([idx[states[i]] for i in ids],device=device)]
+                rows=lp
+                if len(ids)!=len(network):
+                    idx={s:k for k,s in enumerate(network)}
+                    indices=torch.tensor([idx[states[i]] for i in ids])
+                    rows=lp[indices.to(device,non_blocking=True)]
                 j=(rows-torch.empty_like(rows).exponential_().log()).argmax(1)
                 draws=torch.stack([j.double(),rows.gather(1,j[:,None]).flatten()],1).cpu().tolist()
                 picked=dict(zip(ids,draws))
@@ -58,7 +95,7 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0):
                 z=base_logp(s,proposal) if is_prior[i] else cache[s]
                 j=int(np.argmax(z+rng.gumbel(size=len(z))))
                 val=float(z[j])
-            a=s.menu[j]
+            a=s.action_at(j)
             if not math.isfinite(val): raise FloatingPointError('Nonfinite action score')
             behavior[i]+=val-math.log(a.size)
             if a.kind=='R':
@@ -67,6 +104,8 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0):
             actions[i].append(a)
             states[i]=s.step(a)
             if not states[i].terminal: later.append(i)
+        if scores is not None:
+            for s in network: s.drop_candidates()
         # Bound retained CPU menus independent of trajectory length.
         if cached_actions>8192:
             cache.clear()
@@ -77,11 +116,13 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0):
             for o,a,w,p,x in zip(observations,actions,reward,behavior,is_prior)]
 
 
-def rescore(model,batch,oracle=None,chunk=512):
+def rescore(model,batch,oracle=None,chunk=512,*,scores=None):
     """Rebuild all paths. Deduplicate identical states within a gradient step."""
     table={}
     shape=(len(batch),max(p.size for p in batch))
     idx=np.zeros(shape,np.int64)
+    cached_rows, cached_choices = [], []
+    cached = scores.index if scores is not None and oracle is None else {}
     sel=np.zeros(shape,np.int64)
     width=np.zeros(shape)
     weight=np.zeros(shape)
@@ -93,10 +134,16 @@ def rescore(model,batch,oracle=None,chunk=512):
         groups.append(labels.setdefault(p.obs,len(labels)))
         s=State.initial(p.obs)
         for j,a in enumerate(p.actions):
-            idx[i,j]=table.setdefault(s,len(table))
-            k=s.index(a)
-            sel[i,j]=k
-            width[i,j]=math.log(s.menu[k].size)
+            k,size=s.selection(a)
+            hit=cached.get(s)
+            if hit is None:
+                idx[i,j]=table.setdefault(s,len(table))
+                sel[i,j]=k
+            else:
+                idx[i,j]=-1
+                cached_rows.append(i*shape[1]+j)
+                cached_choices.append((hit[0]+k,hit[1]))
+            width[i,j]=math.log(size)
             weight[i,j]=s.log_weight(a)
             valid[i,j]=True
             nxt=s.step(a)
@@ -105,10 +152,17 @@ def rescore(model,batch,oracle=None,chunk=512):
         if not s.terminal or not math.isclose(weight[i].sum(),p.log_reward,abs_tol=1e-9):
             raise ValueError('Incomplete replay or inconsistent reward')
     device=next(model.parameters()).device
-    def tensor(x): return torch.as_tensor(x,device=device)
+    def tensor(x): return torch.as_tensor(x).to(device,non_blocking=True)
     states=list(table)
     # Gather only selected actions, avoiding global padding across chunks.
     qflat=[];vflat=[];positions=[]
+    if cached_rows:
+        # Recover the selected columns independently from the actions, including
+        # exact breakpoint links. No graph enters replay or a saved checkpoint.
+        actions,values=tensor(np.asarray(cached_choices,np.int64)).unbind(1)
+        qflat.append(torch.cat(scores.menus)[actions])
+        vflat.append(torch.cat(scores.values)[values])
+        positions.append(np.asarray(cached_rows,np.int64))
     for start in range(0,len(states),chunk):
         subset=states[start:start+chunk]
         rows=np.flatnonzero(valid.ravel() & (idx.ravel()>=start) & (idx.ravel()<start+chunk))
@@ -132,4 +186,4 @@ def rescore(model,batch,oracle=None,chunk=512):
         return values.new_zeros(idx.size).scatter(0,indices,values).reshape(shape)
     q=restore(qflat)-tensor(width)
     v=restore(vflat) if oracle is None else tensor(np.array([oracle(s) for s in states],dtype=float)[idx])
-    return q,tensor(weight),v,tensor(valid),tensor(groups),len(states)
+    return q,tensor(weight),v,tensor(valid),tensor(groups),len(states)+len(cached)
