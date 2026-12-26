@@ -124,7 +124,7 @@ def monitor_checkpoint(checkpoint, evaluation):
               file=sys.stderr, flush=True)
 
 
-def fit(settings, stop, config_digest, evaluation=None):
+def fit(settings, stop, config_digest, evaluation=None, *, wandb=False):
     from training.engine import train
 
     root = Path(settings["out"])
@@ -147,6 +147,15 @@ def fit(settings, stop, config_digest, evaluation=None):
     failure = root / "failure.json"
     if failure.exists():
         failure.rename(root / f"failure_{time.time_ns()}.json")
+    tracker = None
+    if wandb:
+        # The follower only reads flushed metrics. Keep network calls, W&B
+        # imports and checkpoint evaluation outside the training process.
+        command = [sys.executable, "-B", "-u", "wandb_metrics.py", str(root), "--follow"]
+        try:
+            tracker = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL)
+        except OSError as exc:
+            print(f"Cannot start W&B logger ({exc}). Continuing training.", file=sys.stderr)
     try:
         options = {k: settings[k] for k in LOG_SETTINGS} if resume else settings
         train(options, resume=path if resume else None, stop=stop,
@@ -158,6 +167,7 @@ def fit(settings, stop, config_digest, evaluation=None):
         raise
     if not stamp.exists():
         write_manifest(stamp, sources)
+    return tracker
 
 
 def main():
@@ -170,6 +180,7 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), help="Override the configured training device")
     parser.add_argument("--stop", type=int, help="Pause at this step, keeping the full LR schedule")
     parser.add_argument("--test-dir", type=Path, help="Override the training directory for short test runs")
+    parser.add_argument("--wandb", action="store_true", help="Mirror training and evaluation metrics to W&B")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved settings without training")
     args = parser.parse_args()
     try:
@@ -191,6 +202,8 @@ def main():
     elif not (args.all_seeds or config["all_seeds"]):
         seeds = seeds[:1]
     training = config["training"]
+    if args.wandb and not training["log_every"]:
+        parser.error("--wandb requires training.log_every > 0")
     stop = training["steps"] if args.stop is None else args.stop
     if not 1 <= stop <= training["steps"]:
         parser.error("--stop must be between 1 and the configured number of updates")
@@ -234,7 +247,16 @@ def main():
         root.parent.mkdir(parents=True, exist_ok=True)
         with root.with_name(root.name + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fit(settings, stop, digest, config.get("evaluation"))
+            tracker = fit(settings, stop, digest, config.get("evaluation"), wandb=args.wandb)
+        # Unlock first so the follower can flush the last report and exit.
+        if tracker is not None:
+            try:
+                tracker.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                tracker.kill()
+                tracker.wait()
+            if tracker.returncode:
+                print(f"W&B logger failed. Metrics are available locally in {root}.", file=sys.stderr)
 
 
 if __name__ == "__main__":

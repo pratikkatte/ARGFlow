@@ -1,6 +1,7 @@
 """Check the live importance diagnostics and clipping rates on CPU."""
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,6 +12,25 @@ from environment import Observation
 from likelihood.history import Episode
 from training import engine
 from training.metrics import policy_summary, weight_summary
+
+
+def test_memory_metrics_without_procfs(tmp_path, monkeypatch):
+    status = tmp_path / "missing"
+    assert engine._memory_metrics(torch.device("cpu"), status) == {}
+    # Exercise CUDA reporting even when the tests run on a CPU-only host.
+    device = torch.device("cuda:1")
+    def counter(mib):
+        def read(selected):
+            assert selected == device
+            return mib * 2**20
+        return read
+
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", counter(64))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", counter(8))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", counter(32))
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", counter(72))
+    assert engine._memory_metrics(device, status) == dict(
+        memory_mb=64, gpu_allocated_mib=8, gpu_reserved_mib=32, gpu_peak_reserved_mib=72)
 
 
 def test_weight_summary_uses_log_mean_and_sample_variance():
@@ -56,6 +76,19 @@ def settings(tmp_path):
         save_every=2, snapshot_every=0, log_every=1, probe_every=0,
     )
     return training_settings(83, device="cpu", out=tmp_path / "fit", config=cfg)
+
+
+def test_memory_metrics_in_logged_rows(settings, tmp_path, monkeypatch):
+    status = tmp_path / "status"
+    status.write_bytes(b"VmSize: 8990 kB\nVmHWM:\t4096 kB\nVmRSS:\t1536 kB\n")
+    sample = engine._memory_metrics
+    monkeypatch.setattr(engine, "_memory_metrics", lambda device: sample(device, status))
+    _, history = engine.train(settings, stop=1)
+    log = Path(settings["out"]) / settings["files"]["history"]
+    row = json.loads(log.read_text())
+    assert row == history[0]
+    assert row["host_rss_mib"] == 1.5 and row["host_peak_rss_mib"] == 4.
+    assert "memory_mb" not in row and not any(k.startswith("gpu_") for k in row)
 
 
 def test_metrics_use_current_updates_policy_draws_only(settings, monkeypatch, capsys):

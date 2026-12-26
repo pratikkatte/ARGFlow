@@ -17,6 +17,27 @@ from training.replay import Replay
 from training.tensor_rollout import make_runner
 
 
+def _memory_metrics(device, status=Path('/proc/self/status')):
+    """Sample process RSS and PyTorch allocator counters without synchronizing CUDA."""
+    metrics = {}
+    if device.type == 'cuda':
+        # Preserve memory_mb as the peak allocation since this fit started.
+        metrics.update(memory_mb=torch.cuda.max_memory_allocated(device) / 2**20,
+                       gpu_allocated_mib=torch.cuda.memory_allocated(device) / 2**20,
+                       gpu_reserved_mib=torch.cuda.memory_reserved(device) / 2**20,
+                       gpu_peak_reserved_mib=torch.cuda.max_memory_reserved(device) / 2**20)
+    try:
+        lines = status.read_bytes().splitlines()
+    except OSError:
+        return metrics  # Linux procfs may be unavailable or restricted.
+    names = {b'VmRSS:': 'host_rss_mib', b'VmHWM:': 'host_peak_rss_mib'}
+    for line in lines:
+        fields = line.split()
+        if len(fields) == 3 and fields[0] in names and fields[1].isdigit() and fields[2] == b'kB':
+            metrics[names[fields[0]]] = int(fields[1]) / 1024
+    return metrics
+
+
 @torch.no_grad()
 def clip_gradients(model, groups, mode, limit, *, measure_groups=True):
     """Clip accumulated gradients and return the pre-clip total and group L2 norms."""
@@ -304,8 +325,7 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                 row.update(policy_summary(fresh))
                 row.update(clips.summary(reset=report))
                 row.update({'grad_'+name: value.item() for name, value in raw.items()})
-                if gpu:
-                    row['memory_mb'] = torch.cuda.max_memory_allocated() / 2**20
+                row.update(_memory_metrics(device))
                 if runner is not None and runner.compact_traces:
                     row.update(fresh_trace_mib=trace_bytes / 2**20, fresh_sparse_batches=sparse_batches)
                 if probe:

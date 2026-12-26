@@ -116,6 +116,26 @@ Training pauses for each scheduled check. The evaluator uses the checkpoint devi
 
 Setting `training.log_every` to zero also disables live checks. For multiple observed panels, weight statistics are kept separate by observation and the single-panel monitor is skipped. A small bank may miss rare high weights. Use the full evaluation for checkpoint comparisons.
 
+### Weights & Biases
+
+Tracking is optional. To start or resume a fit with live charts, install W&B in the training environment, sign in once and add `--wandb`. Keep `training.log_every` positive.
+
+```bash
+python -m pip install 'wandb>=0.27,<1'
+wandb login
+python fit.py --config configs/s6-snp-rolling.yaml --wandb
+```
+
+To attach to a fit already running without `--wandb`, run one follower in another shell. It uploads existing rows, follows new reports and exits when the fit releases its lock. Omit `--follow` for a one-time upload.
+
+```bash
+python wandb_metrics.py results/runs/s6-snp-quarter-rolling-5k-b128-wide24x64/train/1/rolling --follow
+```
+
+The project defaults to `ARGFlow`. Set `WANDB_PROJECT` or `WANDB_ENTITY` to change the destination, or `WANDB_MODE=offline` to keep a local W&B run. Online resumes use the same run when the fit directory and original `config.json` are unchanged. Use only one follower per fit. The follower reads local JSONL files in a separate process. It sends scalar metrics and selected settings and leaves the training data, code and checkpoints on disk.
+
+Charts use `train/step` and `eval/step` independently. Percentage charts for ESS/N, maximum weight and clipping end in `_pct`. On CUDA, `train/gpu_peak_allocated_gib` converts the existing `memory_mb` peak from MiB to GiB. New training processes also report current and peak Linux process RSS, current CUDA allocation, and current and peak PyTorch reserved memory in MiB. Peaks reset when the trainer restarts.
+
 ### Action-pooled flow
 
 With `training.flow: action_pool`, the flow MLP receives the transformer summary, global features and three mean embeddings in coalescence, recombination and mutation order. Each legal pair and eligible site contributes once. Each splitting lineage contributes in proportion to its number of available breakpoint links, since all of its links share a candidate embedding. Empty groups contribute zero vectors. The global features retain information about how many actions are available.

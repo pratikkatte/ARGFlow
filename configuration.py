@@ -293,6 +293,7 @@ def training_identity(settings):
 # after comparing the effective settings and validating the remaining sources.
 COMPATIBLE_SOURCES = {
     "fit.py": {
+        "269b0705056ae2f16b9b4cc6b9a9d873df19b90ca630596fa51794033d4c79e1",
         "ed8377a471ea114d7b7945fb588ebf0c62a16ceb958c6a90c818d4da1e93566f",
         "20ef21cdad20141c1957ac5d245be284061f72521234d43062ad778c0be73112",
         "106f40940fed52deef4fe6f02e9f6e94615f0d07bf86934b79b12b528fec6c22",
@@ -304,6 +305,7 @@ COMPATIBLE_SOURCES = {
         "977f887c6cd314ce6783c967e7c8cb2afd9eaef8fdee943c003b2cdb9bc00e81",
     },
     "configuration.py": {
+        "5c1075833188667cf24c880389d24d058080e03615fb1506e49babbcfd5c2845",
         "e1a61af4ff700260c61c95729119969082c276bacf65c108da4df1b1ec580f56",
         "7eb2bc1742954b3e0ae63847c27851002dd906d0791aeaa3ec7f955b48b7ba93",
         "358bb23bd8f8b7a7ce5d8f4f01fc32bd322d60a1ea000c517d5e63ea04898eb4",
@@ -323,6 +325,7 @@ COMPATIBLE_SOURCES = {
         "c71bef607d7c56f302f08827e467579d630f1d420dece4fe39a0713e6b8fae61",
     },
     "training/engine.py": {
+        "c1c0bf2c6d9ab2075ea89c9eee5b79566de08f006eb8dbb748616d102a6176b8",
         "e49894db6568a8d5d17437fb0835af702b084e8af800374911fbcf0f4b6476c2",
         "d6a894f74c902908a130c38e0a47abb29ca9498a9a10bfb94e97fbc0d673a4d8",
         "182b5fe79d9f0b600090b7c09eea7772f5ed4cb1413fd6de5cdf63703b1a6545",
