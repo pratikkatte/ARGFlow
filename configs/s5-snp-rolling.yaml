@@ -1,0 +1,64 @@
+# S5 SNP-guided CUDA fit with conditional matching and rolling ESS. Use --seed 2 for the second seed.
+seeds: [1, 2]
+all_seeds: false
+observation: data/S5/test.jsonl
+run: s5-snp-quarter-rolling-5k-b128-wide24x64
+variant: rolling
+training:
+  device: cuda
+  rollout_backend: compiled
+  wide_lineages: 24
+  wide_intervals: 64  # Per lineage, after the initial 14 x 16 graph overflows.
+  compact_traces: true  # Save only visited states, with lossless int16 fields on S5.
+  trace_budget_mib: 6144  # Per trace. Activations and scratch space use additional memory.
+  activation_checkpoint_mib: 49152  # Recompute later chunks above 48 GiB on the 80 GB A100.
+  threads: 1
+  steps: 5000
+  width: 32
+  depth: 2
+  pair_features: true
+  flow: shared
+  flow_prior: true
+  mutation_base: unit
+  snp_bins: true
+  snp_mix: 0.5
+  split_scale: 0.25
+  amp: false
+  objective: ConditionalSubTB
+  conditional_weight: 10.0
+  conditional_pairs: 8
+  ess_weight: 1.0
+  ess_prefix_mix: 0.0  # Use complete histories for the ESS penalty.
+  ess_window: 4096  # Use the full FIFO for the rolling scale.
+  lam: 0.99
+  tb_weight: 0.0
+  lr: 0.001
+  flow_lr: 0.002
+  decay_steps: null  # Use all 5,000 updates for cosine decay.
+  min_lr_ratio: 0.1
+  clip_mode: independent
+  clip: 100.0
+  batch: 128
+  accum: 1
+  explore: 0
+  replay: 32  # Included in the batch once the replay buffer is full.
+  replay_mode: high_weight
+  capacity: 4096
+  replay_top_fraction: 0.1
+  chunk: 2048  # Bound pair-feature scratch space on the wider graph.
+  cap: 50000  # Maximum decisions per path, independent of the update count.
+  save_every: 25
+  snapshot_every: 500
+  log_every: 10  # Report sparse fallback and timing for the logged update.
+  probe_every: 0
+evaluation:
+  monitor_every: 500
+  device: cuda
+  rollout_backend: auto
+  master: 561210
+  key_step: 5000
+  banks: 10
+  draws: 1024
+  batch: 128
+  cap: 50000
+  paired_keys: true

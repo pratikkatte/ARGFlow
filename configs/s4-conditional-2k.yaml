@@ -1,0 +1,71 @@
+# S4 CPU conditional path matching. See configs/s4-subtb.yaml for the matched control.
+# The previous CUDA profile is preserved in configs/s6-50k.yaml.
+seeds: [17, 27, 37, 47, 57]
+all_seeds: false                 # false runs just the first listed seed
+observation: data/S4/test.jsonl
+
+# Absolute paths or paths relative to fit.py.
+output_dir: results
+run: s4-pairs-2k-b8
+variant: conditional                # A label for this model
+paths:
+  runs: runs                    # Use "." to put named runs directly under output_dir
+  train: train                  # Directory for checkpoints and training logs
+  eval: eval                    # Directory for sampled histories and scores
+  fit: "{seed}/{variant}"       # Relative to train or eval, e.g. "model-{seed}"
+  latest: latest.pt             # Full checkpoint used to resume training
+  snapshot: "step{step:06d}.pt" # Model-only snapshots
+  history: train.jsonl          # Training metrics
+
+training:
+  device: cpu                  # cpu or cuda
+  rollout_backend: sparse
+  threads: 1
+  steps: 2000
+  width: 32
+  depth: 2
+  pair_features: true
+  flow: shared                  # shared, action_pool, detached, separate or source
+  flow_prior: true
+  mutation_base: unit           # unit or physical
+  split_scale: 1.0              # Multiplier on proposal recombination odds
+  amp: false                    # BF16 on supported GPUs
+
+  objective: ConditionalSubTB   # SubTB with conditional KL on legal adjacent swaps
+  conditional_weight: 10.0      # Multiplier on mean forward KL
+  conditional_pairs: 8          # Positions tried per path, sampled without replacement
+  lam: 0.99                     # Geometric weighting for SubTB and Hybrid
+  tb_weight: 0.0                # Hybrid adds this multiple of TB to SubTB
+  lr: 0.001                     # Adam learning rate for encoder and policy
+  flow_lr: 0.002
+  decay_steps: null             # null uses steps for the cosine schedule
+  min_lr_ratio: 0.1             # Fraction of the initial rates at the end of decay
+  clip_mode: independent        # independent (encoder, policy, flow) or global
+  clip: 10.0                    # L2 limit per group or across all parameters
+
+  batch: 8                      # Paths per microbatch, including replay
+  accum: 1                      # Microbatches per optimizer update
+  explore: 0                    # Fresh paths drawn from the base proposal
+  replay: 2                     # Set to 0 to disable replay
+  replay_mode: high_weight      # high_weight or uniform_fifo, see README for others
+  capacity: 256
+  replay_top_fraction: 0.10     # Eligible fraction for high_weight replay
+  chunk: 512                   # States per neural rescoring call
+  cap: 10000                    # Maximum decisions per trajectory
+  save_every: 100                # Recovery checkpoint interval
+  snapshot_every: 500           # Save every 500 updates
+  log_every: 25                 # Console and JSONL interval, 0 disables both
+  probe_every: 0                # Optional extra gradient comparisons every N steps
+
+# Paired evaluation after training.
+evaluation:
+  monitor_every: 0  # Evaluate independent banks after training.
+  device: cpu
+  rollout_backend: sparse
+  master: 421731
+  key_step: 2000
+  banks: 8
+  draws: 1024
+  batch: 8
+  cap: 10000
+  paired_keys: true

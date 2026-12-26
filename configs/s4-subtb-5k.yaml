@@ -1,0 +1,53 @@
+# Paired S4 CPU control. Same settings as the conditional fit except for the auxiliary loss.
+seeds: [17, 27, 37, 47, 57]
+all_seeds: false
+observation: data/S4/test.jsonl
+run: s4-ess-5k-b8
+variant: subtb
+training:
+  device: cpu
+  rollout_backend: sparse
+  threads: 1
+  steps: 5000
+  width: 32
+  depth: 2
+  pair_features: true
+  flow: shared
+  flow_prior: true
+  mutation_base: unit
+  split_scale: 1.0
+  snp_bins: false
+  amp: false
+  objective: SubTB
+  lam: 0.99
+  tb_weight: 0.0
+  lr: 0.001
+  flow_lr: 0.002
+  decay_steps: null
+  min_lr_ratio: 0.1
+  clip_mode: independent
+  clip: 10.0
+  batch: 8
+  accum: 1
+  explore: 0
+  replay: 2
+  replay_mode: high_weight
+  capacity: 256
+  replay_top_fraction: 0.1
+  chunk: 512
+  cap: 10000
+  save_every: 100
+  snapshot_every: 500
+  log_every: 25
+  probe_every: 0
+evaluation:
+  monitor_every: 0  # Evaluate independent banks after training.
+  device: cpu
+  rollout_backend: sparse
+  master: 552703
+  key_step: 5000
+  banks: 8
+  draws: 1024
+  batch: 8
+  cap: 10000
+  paired_keys: true

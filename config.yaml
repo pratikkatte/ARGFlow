@@ -1,12 +1,13 @@
-# Edit the seed list here. Each seed gets a separate fit.
-seeds: [1]
-all_seeds: true                 # false runs just the first listed seed
-observation: data/S6/test.jsonl
+# S4 CPU conditional path matching. See configs/s4-subtb-5k.yaml for the matched control.
+# The previous CUDA profile is preserved in configs/s6-50k.yaml.
+seeds: [17, 27, 37, 47, 57]
+all_seeds: false                 # false runs just the first listed seed
+observation: data/S4/test.jsonl
 
 # Absolute paths or paths relative to fit.py.
 output_dir: results
-run: s6-shared-compiled-50k      # Separate from the existing 5,000-step fit
-variant: default                # A label for this model
+run: s4-ess-5k-b8
+variant: conditional                # A label for this model
 paths:
   runs: runs                    # Use "." to put named runs directly under output_dir
   train: train                  # Directory for checkpoints and training logs
@@ -17,10 +18,10 @@ paths:
   history: train.jsonl          # Training metrics
 
 training:
-  device: cuda                  # cpu or cuda
-  rollout_backend: compiled     # As in the 5,000-step CUDA fit
+  device: cpu                  # cpu or cuda
+  rollout_backend: sparse
   threads: 1
-  steps: 50000
+  steps: 5000
   width: 32
   depth: 2
   pair_features: true
@@ -30,7 +31,11 @@ training:
   split_scale: 1.0              # Multiplier on proposal recombination odds
   amp: false                    # BF16 on supported GPUs
 
-  objective: SubTB              # SubTB, Hybrid, DB, TB or VI
+  objective: ConditionalSubTB   # SubTB with conditional KL on legal adjacent swaps
+  conditional_weight: 10.0      # Multiplier on mean forward KL
+  conditional_pairs: 8          # Positions tried per path, sampled without replacement
+  ess_weight: 0.0               # Set to 1 for the ESS study and choose a new variant
+  ess_prefix_mix: 0.0           # Share assigned to early decisions (0.5 in the prefix study)
   lam: 0.99                     # Geometric weighting for SubTB and Hybrid
   tb_weight: 0.0                # Hybrid adds this multiple of TB to SubTB
   lr: 0.001                     # Adam learning rate for encoder and policy
@@ -40,28 +45,29 @@ training:
   clip_mode: independent        # independent (encoder, policy, flow) or global
   clip: 10.0                    # L2 limit per group or across all parameters
 
-  batch: 128                      # Paths per microbatch, including replay
+  batch: 8                      # Paths per microbatch, including replay
   accum: 1                      # Microbatches per optimizer update
   explore: 0                    # Fresh paths drawn from the base proposal
-  replay: 32                     # Set to 0 to disable replay
+  replay: 2                     # Set to 0 to disable replay
   replay_mode: high_weight      # high_weight or uniform_fifo, see README for others
-  capacity: 4096
+  capacity: 256
   replay_top_fraction: 0.10     # Eligible fraction for high_weight replay
-  chunk: 1024                   # States per neural rescoring call
+  chunk: 512                   # States per neural rescoring call
   cap: 10000                    # Maximum decisions per trajectory
-  save_every: 25                # Recovery checkpoint interval
-  snapshot_every: 1000          # Save model snapshots every 1,000 updates
+  save_every: 100                # Recovery checkpoint interval
+  snapshot_every: 500           # Save every 500 updates
   log_every: 25                 # Console and JSONL interval, 0 disables both
   probe_every: 0                # Optional extra gradient comparisons every N steps
 
-# Optional for fit.py. One live bank every 1,000 steps, all banks at final evaluation.
+# Paired evaluation after training.
 evaluation:
-  device: cuda
-  rollout_backend: auto         # auto, sparse, tensor or compiled
-  master: 561210
-  key_step: 5000                # RNG key only. Pair the first 10 banks with the 5k fit.
-  banks: 100
-  draws: 1024                    # Histories per bank
-  batch: 128                    # Parallel histories per neural rollout
+  monitor_every: 0  # Evaluate independent banks after training.
+  device: cpu
+  rollout_backend: sparse
+  master: 552703
+  key_step: 5000
+  banks: 8
+  draws: 1024
+  batch: 8
   cap: 10000
   paired_keys: true

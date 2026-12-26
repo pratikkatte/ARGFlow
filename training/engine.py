@@ -106,6 +106,14 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
     else:
         cfg=configure(options)
         recorded=cfg
+    conditional = cfg['objective'] == 'ConditionalSubTB'
+    if conditional:
+        from gfn.conditional import conditional_loss
+    if cfg['ess_weight']:
+        from gfn.ess import ess_loss
+    if cfg['ess_window']:
+        from gfn.rolling import rolling_loss
+    kind = 'SubTB' if conditional else cfg['objective']
     device=torch.device(cfg['device'])
     gpu=device.type=='cuda'
     if gpu and not torch.cuda.is_available(): raise RuntimeError('Requested CUDA is unavailable')
@@ -200,7 +208,8 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
             sparse_batches = trace_bytes = 0
             probe = interval and cfg['probe_every'] and it % cfg['probe_every'] == 0
             probes = None
-            for _ in range(cfg['accum']):
+            aux_losses, ess_losses, pair_count, scale_sum = [], [], 0, 0.
+            for micro in range(cfg['accum']):
                 reused = replay.draw(cfg['replay'], rng)
                 replayed += len(reused)
                 chosen = [observations[j] for j in rng.integers(len(dataset), size=cfg['batch']-len(reused))]
@@ -229,12 +238,29 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                             diff = (checked - sampled).abs().max().item()
                             raise ArithmeticError(f'Inconsistent policy replay, max log q difference {diff}')
 
-                loss = objective(q, k, v, mask, cfg['objective'], cfg['lam'], cfg['tb_weight'], groups)
+                loss = objective(q, k, v, mask, kind, cfg['lam'], cfg['tb_weight'], groups)
                 if probe:
                     tb = loss if cfg['objective'] == 'TB' else objective(q, k, v, mask, 'TB')
-                    sub = loss if cfg['objective'] == 'SubTB' else objective(q, k, v, mask, 'SubTB', cfg['lam'])
+                    sub = loss if kind == 'SubTB' else objective(q, k, v, mask, 'SubTB', cfg['lam'])
                     grads = probe_gradients(sub, tb, parameters)
                     probes = grads if probes is None else probes.add_(grads)
+                if conditional:
+                    # Reconstruct this auxiliary stream on resume without changing rollout RNG.
+                    aux, count = conditional_loss(
+                        model, paths + reused, q, k, pairs=cfg['conditional_pairs'],
+                        chunk=cfg['chunk'], rng=np.random.default_rng([seed, it, micro]))
+                    aux_losses.append(aux.detach())
+                    pair_count += count
+                    loss = loss + cfg['conditional_weight'] * aux
+                if cfg['ess_weight']:
+                    if cfg['ess_window']:
+                        penalty, scale = rolling_loss(q, k, v, mask, paths[:n_policy],
+                                                      replay.items, cfg['ess_window'])
+                        scale_sum += scale
+                    else:
+                        penalty = ess_loss(q, k, v, mask, groups, n_policy, cfg['ess_prefix_mix'])
+                    ess_losses.append(penalty.detach())
+                    loss = loss + cfg['ess_weight'] * penalty
                 losses.append(loss.detach())
                 (loss / cfg['accum']).backward()
 
@@ -257,6 +283,17 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
             if report or probe:
                 row = dict(step=it, loss=mean_loss, lr=lr, grad=norm.item(), seconds=elapsed,
                            fresh=len(fresh), replayed=replayed, update_seconds=update_seconds)
+                if conditional or ess_losses:
+                    row['subtb_loss'] = mean_loss
+                if ess_losses:
+                    if cfg['ess_window']:
+                        row['ess_scale'] = scale_sum / len(ess_losses)
+                    row['ess_loss'] = torch.stack(ess_losses).mean().item()
+                    row['subtb_loss'] -= cfg['ess_weight'] * row['ess_loss']
+                if conditional:
+                    kl = torch.stack(aux_losses).mean().item()
+                    row.update(conditional_kl=kl, conditional_pairs=pair_count)
+                    row['subtb_loss'] -= cfg['conditional_weight'] * kl
                 row.update(policy_summary(fresh))
                 row.update(clips.summary(reset=report))
                 row.update({'grad_'+name: value.item() for name, value in raw.items()})

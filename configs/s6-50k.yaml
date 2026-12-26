@@ -1,0 +1,67 @@
+# Edit the seed list here. Each seed gets a separate fit.
+seeds: [1]
+all_seeds: true                 # false runs just the first listed seed
+observation: data/S6/test.jsonl
+
+# Absolute paths or paths relative to fit.py.
+output_dir: results
+run: s6-shared-compiled-50k      # Separate from the existing 5,000-step fit
+variant: default                # A label for this model
+paths:
+  runs: runs                    # Use "." to put named runs directly under output_dir
+  train: train                  # Directory for checkpoints and training logs
+  eval: eval                    # Directory for sampled histories and scores
+  fit: "{seed}/{variant}"       # Relative to train or eval, e.g. "model-{seed}"
+  latest: latest.pt             # Full checkpoint used to resume training
+  snapshot: "step{step:06d}.pt" # Model-only snapshots
+  history: train.jsonl          # Training metrics
+
+training:
+  device: cuda                  # cpu or cuda
+  rollout_backend: compiled     # As in the 5,000-step CUDA fit
+  threads: 1
+  steps: 50000
+  width: 32
+  depth: 2
+  pair_features: true
+  flow: shared                  # shared, action_pool, detached, separate or source
+  flow_prior: true
+  mutation_base: unit           # unit or physical
+  split_scale: 1.0              # Multiplier on proposal recombination odds
+  amp: false                    # BF16 on supported GPUs
+
+  objective: SubTB              # SubTB, Hybrid, DB, TB or VI
+  lam: 0.99                     # Geometric weighting for SubTB and Hybrid
+  tb_weight: 0.0                # Hybrid adds this multiple of TB to SubTB
+  lr: 0.001                     # Adam learning rate for encoder and policy
+  flow_lr: 0.002
+  decay_steps: null             # null uses steps for the cosine schedule
+  min_lr_ratio: 0.1             # Fraction of the initial rates at the end of decay
+  clip_mode: independent        # independent (encoder, policy, flow) or global
+  clip: 10.0                    # L2 limit per group or across all parameters
+
+  batch: 128                      # Paths per microbatch, including replay
+  accum: 1                      # Microbatches per optimizer update
+  explore: 0                    # Fresh paths drawn from the base proposal
+  replay: 32                     # Set to 0 to disable replay
+  replay_mode: high_weight      # high_weight or uniform_fifo, see README for others
+  capacity: 4096
+  replay_top_fraction: 0.10     # Eligible fraction for high_weight replay
+  chunk: 1024                   # States per neural rescoring call
+  cap: 10000                    # Maximum decisions per trajectory
+  save_every: 25                # Recovery checkpoint interval
+  snapshot_every: 1000          # Save model snapshots every 1,000 updates
+  log_every: 25                 # Console and JSONL interval, 0 disables both
+  probe_every: 0                # Optional extra gradient comparisons every N steps
+
+# Optional for fit.py. One live bank every 1,000 steps, all banks at final evaluation.
+evaluation:
+  device: cuda
+  rollout_backend: auto         # auto, sparse, tensor or compiled
+  master: 561210
+  key_step: 5000                # RNG key only. Pair the first 10 banks with the 5k fit.
+  banks: 100
+  draws: 1024                    # Histories per bank
+  batch: 128                    # Parallel histories per neural rollout
+  cap: 10000
+  paired_keys: true
