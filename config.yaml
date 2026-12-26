@@ -1,11 +1,11 @@
 # Edit the seed list here. Each seed gets a separate fit.
 seeds: [1]
 all_seeds: true                 # false runs just the first listed seed
-observation: data/S4/test.jsonl
+observation: data/S6/test.jsonl
 
 # Absolute paths or paths relative to fit.py.
 output_dir: results
-run: s4-shared-compiled-50k      # Separate from the existing 5,000-step fit
+run: s6-shared-compiled-50k      # Separate from the existing 5,000-step fit
 variant: default                # A label for this model
 paths:
   runs: runs                    # Use "." to put named runs directly under output_dir

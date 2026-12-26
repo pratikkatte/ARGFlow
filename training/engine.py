@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from pathlib import Path
 import numpy as np
 import torch
-from configuration import LOG_SETTINGS, configure, normalize_checkpoint
+from configuration import LOG_SETTINGS, configure, normalize_checkpoint, wide_shape
 from environment import read_data
 from gfn.objectives import objective
 from training import network,read_checkpoint
@@ -121,7 +121,10 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
     obs_map={o.name:o for o in observations}
     dataset=[o.to_dict() for o in observations]
     model=network(cfg).to(device)
-    runner=make_runner(model, observations, cfg['batch'], cfg['rollout_backend'], cfg['explore'])
+    runner=make_runner(model, observations, cfg['batch'], cfg['rollout_backend'], cfg['explore'],
+                       wide_shape=wide_shape(cfg),
+                       compact_traces=cfg['compact_traces'], trace_budget_mib=cfg['trace_budget_mib'],
+                       activation_checkpoint_mib=cfg['activation_checkpoint_mib'])
     parameters={'encoder':[],'policy':[],'flow':[]}
     for name,p in model.named_parameters():
         group='encoder' if name.startswith('encoder.') else 'flow' if name.startswith('flow') else 'policy'
@@ -194,6 +197,7 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
             opt.zero_grad(set_to_none=True)
             fresh, losses = [], []
             replayed = 0
+            sparse_batches = trace_bytes = 0
             probe = interval and cfg['probe_every'] and it % cfg['probe_every'] == 0
             probes = None
             for _ in range(cfg['accum']):
@@ -208,6 +212,11 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                     (out / 'failure.json').write_text(json.dumps(dict(step=it, **exc.details)))
                     raise
                 fresh.extend(paths)
+                if runner is not None and runner.compact_traces:
+                    if scores.trace is None:
+                        sparse_batches += 1
+                    else:
+                        trace_bytes = max(trace_bytes, sum(x.nbytes for x in scores.trace.fields))
                 q, k, v, mask, groups, _ = rescore(model, paths + reused, chunk=cfg['chunk'], scores=scores)
                 del scores
                 # Only fresh policy draws have comparable behavior scores.
@@ -242,16 +251,19 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
             scheduler.step()
             if cfg['replay']:
                 replay.add(fresh, rng)
-            elapsed += time.perf_counter() - start
+            update_seconds = time.perf_counter() - start
+            elapsed += update_seconds
 
             if report or probe:
                 row = dict(step=it, loss=mean_loss, lr=lr, grad=norm.item(), seconds=elapsed,
-                           fresh=len(fresh), replayed=replayed)
+                           fresh=len(fresh), replayed=replayed, update_seconds=update_seconds)
                 row.update(policy_summary(fresh))
                 row.update(clips.summary(reset=report))
                 row.update({'grad_'+name: value.item() for name, value in raw.items()})
                 if gpu:
                     row['memory_mb'] = torch.cuda.max_memory_allocated() / 2**20
+                if runner is not None and runner.compact_traces:
+                    row.update(fresh_trace_mib=trace_bytes / 2**20, fresh_sparse_batches=sparse_batches)
                 if probe:
                     row.update(probe_stats(probes / cfg['accum'], parameters))
                 history.append(row)

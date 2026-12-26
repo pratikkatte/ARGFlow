@@ -2,11 +2,16 @@
 seeds: [1, 2]
 all_seeds: false
 observation: data/S6/test.jsonl
-run: s6-snp-quarter-5k-b128
+run: s6-snp-quarter-5k-b128-wide24x64
 variant: default
 training:
   device: cuda
-  rollout_backend: tensor
+  rollout_backend: compiled
+  wide_lineages: 24
+  wide_intervals: 64  # Per lineage, after the initial 14 x 16 graph overflows.
+  compact_traces: true  # Save only visited states, with lossless int16 fields on S6.
+  trace_budget_mib: 6144  # Per trace. Activations and scratch space use additional memory.
+  activation_checkpoint_mib: 49152  # Recompute later chunks above 48 GiB on the 80 GB A100.
   threads: 1
   steps: 5000
   width: 32
@@ -27,7 +32,7 @@ training:
   decay_steps: null  # Use all 5,000 updates for cosine decay.
   min_lr_ratio: 0.1
   clip_mode: independent
-  clip: 10.0
+  clip: 100.0
   batch: 128
   accum: 1
   explore: 0
@@ -35,11 +40,11 @@ training:
   replay_mode: high_weight
   capacity: 4096
   replay_top_fraction: 0.1
-  chunk: 1024
-  cap: 10000
+  chunk: 2048  # Bound pair-feature scratch space on the wider graph.
+  cap: 50000  # Maximum decisions per path, independent of the update count.
   save_every: 25
   snapshot_every: 500
-  log_every: 5
+  log_every: 10  # Report sparse fallback and timing for the logged update.
   probe_every: 0
 evaluation:
   monitor_every: 500
@@ -50,5 +55,5 @@ evaluation:
   banks: 10
   draws: 1024
   batch: 128
-  cap: 10000
+  cap: 50000
   paired_keys: true

@@ -69,6 +69,8 @@ def test_metrics_use_current_updates_policy_draws_only(settings, monkeypatch, ca
 
     monkeypatch.setattr(engine, "rollout", record)
     _, rows = engine.train(settings, stop=2)
+    assert all(row["update_seconds"] > 0 for row in rows)
+    assert rows[-1]["seconds"] == pytest.approx(sum(row["update_seconds"] for row in rows))
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 2
     for label in ("loss", "ESS/N", "Var(log w)", "max w", "log Z", "grad", "clip"):

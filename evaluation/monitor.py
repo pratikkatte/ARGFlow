@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
-from configuration import ROOT, prefer_conda_packages
+from configuration import ROOT, prefer_conda_packages, wide_shape
 
 if __name__ == "__main__":
     prefer_conda_packages()
@@ -45,7 +45,7 @@ def evaluate(checkpoint, draws, batch, master):
     model = network(cfg)
     model.load_state_dict(saved["model"])
     model.to(cfg["device"]).eval().requires_grad_(False)
-    runner = make_runner(model, observations, batch, "auto")
+    runner = make_runner(model, observations, batch, "auto", wide_shape=wide_shape(cfg))
 
     # A separate spawn branch keeps monitoring independent of final bank keys.
     streams = np.random.SeedSequence([master, seed, step], spawn_key=(3,))

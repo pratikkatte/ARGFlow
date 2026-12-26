@@ -10,7 +10,8 @@ from policy.batched import FeatureBuilder
 from policy.dense import DensePolicy
 
 
-def make_runner(model, observations, batch, backend='auto', explore=0):
+def make_runner(model, observations, batch, backend='auto', explore=0, *, wide_shape=(20, 40),
+                compact_traces=False, trace_budget_mib=1280, activation_checkpoint_mib=None):
     """Select the tensor path only when the whole batch shares a representation."""
     device = next(model.parameters()).device
     obs = observations[0]
@@ -26,7 +27,8 @@ def make_runner(model, observations, batch, backend='auto', explore=0):
     if backend == 'auto' and batch < 32:
         return None
     return TensorRollout(model, obs, batch, K=max(obs.n+4, 14), grow=True,
-                         compiled=backend == 'compiled')
+                         wide_shape=wide_shape, compiled=backend == 'compiled', compact_traces=compact_traces,
+                         trace_budget_mib=trace_budget_mib, activation_checkpoint_mib=activation_checkpoint_mib)
 
 
 def _fields(state):
@@ -36,6 +38,60 @@ def _fields(state):
 def _copy(dst, src):
     for target, value in zip(_fields(dst), _fields(src)):
         target.copy_(value)
+
+
+class _Snapshots:
+    """Save pre-action states in time order, optionally packing active rows in blocks."""
+    def __init__(self, runner, state):
+        self.blocks = []
+        self.rows = self.used = 0
+        self.max_rows = runner.trace_depth * runner.batch
+        self.buffer = None
+        if runner.compact_traces:
+            # Stage whole polling windows. Reuse the same space even if one
+            # trajectory continues for thousands of steps after its peers.
+            window = runner.window
+            size = max(window, min(128, runner.trace_depth) // window * window)
+            self.buffer = tuple(x.new_empty((size, *x.shape),
+                                            dtype=runner.snapshot_dtype if i < 3 else x.dtype)
+                                for i, x in enumerate(_fields(state)))
+
+    def save(self, state):
+        if self.buffer is None:
+            self.blocks.append(tuple(x.clone() for x in _fields(state)))
+            return
+        for dst, src in zip(self.buffer, _fields(state)):
+            dst[self.used].copy_(src)
+        self.used += 1
+
+    def pack(self, masks, *, finish=False):
+        if self.buffer is None or (not finish and self.used < len(self.buffer[0])):
+            return
+        # Fresh masks cover all graph slots, including unused replay slots.
+        # Selecting in time-major order also removes gaps during expansion.
+        valid = masks[-self.used:]
+        if isinstance(valid, list):
+            valid = torch.stack(valid)
+        rows = valid.flatten().nonzero().flatten()
+        self.rows += rows.numel()
+        if self.rows > self.max_rows:
+            return  # The caller will discard this trace and rescore sparsely.
+        self.blocks.append(tuple(x[:self.used].flatten(0, 1).index_select(0, rows)
+                                 for x in self.buffer))
+        self.used = 0
+
+    def fits(self, runner):
+        if self.buffer is None:
+            return len(self.blocks) <= runner.trace_depth
+        return self.rows <= runner.trace_depth * runner.batch
+
+    def fields(self, batch, visits):
+        if self.buffer is not None:
+            if len(self.blocks) == 1:
+                return list(self.blocks[0])
+            return [torch.cat(xs) for xs in zip(*self.blocks)]
+        return [torch.stack(xs)[:, :batch].flatten(0, 1).index_select(0, visits)
+                for xs in zip(*self.blocks)]
 
 
 def _capture(device, advance, compiled):
@@ -58,10 +114,19 @@ class TensorRollout:
     """A narrow graph and an optional wider one, both reading live model weights."""
     window = 8
 
-    def __init__(self, model, obs, batch, K=14, S=16, *, grow=False, compiled=False):
+    def __init__(self, model, obs, batch, K=14, S=16, *, grow=False, compiled=False, wide_shape=(20, 40),
+                 compact_traces=False, trace_budget_mib=1280, activation_checkpoint_mib=None):
         self.model, self.obs, self.batch = model, obs, batch
         self.grow, self.wide = grow, None
+        self.wide_shape = wide_shape
         self.compiled = compiled
+        self.compact_traces = compact_traces
+        self.trace_budget_mib = trace_budget_mib
+        self.activation_checkpoint_mib = activation_checkpoint_mib
+        # Only stored coordinates and descendant masks can be narrowed.
+        # The live transition and feature computations always use int64.
+        fits_short = max(obs.length, obs.full) <= torch.iinfo(torch.int16).max
+        self.snapshot_dtype = torch.int16 if compact_traces and fits_short else torch.int64
         device = self.device = next(model.parameters()).device
         self.builder = FeatureBuilder(obs, device, K, pair_features=model.pair_features)
         self.policy = DensePolicy(model, obs, device, K)
@@ -79,12 +144,15 @@ class TensorRollout:
         self.menu_rows = 0
         # Bound saved pre-action states even when one unusually long path
         # keeps the whole padded batch alive. Sparse replay needs only actions.
-        state_bytes = sum(x.nbytes for x in _fields(self.state))
-        budget = 256 << 20
+        state_bytes = (3 * self.state.left.numel() * self.snapshot_dtype.itemsize
+                       + sum(x.nbytes for x in _fields(self.state)[3:]))
+        budget = min(trace_budget_mib << 20, 256 << 20)
         if device.type == 'cuda':
             total = torch.cuda.get_device_properties(device).total_memory
-            budget = min(1280 << 20, total // 48)
-            self.activation_limit = min(16 << 30, total // 4)
+            budget = min(trace_budget_mib << 20, total // (4 if compact_traces else 48))
+            # Reserve space for replay, transient feature tensors and backward.
+            self.activation_limit = (min(16 << 30, total // 4) if activation_checkpoint_mib is None
+                                     else min(activation_checkpoint_mib << 20, total * 2 // 3))
         self.trace_depth = budget // state_bytes
 
     def _advance(self):
@@ -134,11 +202,15 @@ class TensorRollout:
         self.bad.zero_()
 
     def _wider_runner(self):
-        # Pay for the larger buffers only on demand. Occasional overflows
-        # should not trigger a second full policy compilation.
+        # Long fits reuse the compiled wide graph after its first overflow.
         if self.wide is None:
             _, K, S = self.state.bits.shape
-            self.wide = TensorRollout(self.model, self.obs, self.batch, max(K, 20), max(S, 40))
+            k, s = self.wide_shape
+            self.wide = TensorRollout(self.model, self.obs, self.batch, max(K, k), max(S, s),
+                                      compiled=self.compact_traces and self.compiled,
+                                      compact_traces=self.compact_traces,
+                                      trace_budget_mib=self.trace_budget_mib,
+                                      activation_checkpoint_mib=self.activation_checkpoint_mib)
         return self.wide
 
     def _expand(self, history, masks, states):
@@ -151,11 +223,14 @@ class TensorRollout:
         def pad(fields):
             return (*(F.pad(x, (0, s-S, 0, k-K)) for x in fields[:3]), *fields[3:])
 
-        if len(history) > wide.trace_depth:
-            states = None
         if states is not None:
-            for t, fields in enumerate(states):
-                states[t] = pad(fields)
+            if states.fits(wide):
+                expanded = _Snapshots(wide, wide.state)
+                expanded.rows = states.rows
+                expanded.blocks = [pad(fields) for fields in states.blocks]
+                states = expanded
+            else:
+                states = None
         # Before this single expansion all masks are contiguous prefixes.
         # Each frozen row retains the state just before its own last jump.
         fields = pad(_fields(self.state))
@@ -170,7 +245,7 @@ class TensorRollout:
         links = torch.randint(1 << 62, (n, 2, self.batch), device=self.device, generator=generator)
         for t in range(n):
             if states is not None:
-                states.append(tuple(x.clone() for x in _fields(self.state)))
+                states.save(self.state)
             self.noise.copy_(noise[t])
             self.random_links.copy_(links[t])
             if self.graph is not None:
@@ -198,14 +273,18 @@ class TensorRollout:
         generator = torch.Generator(device=self.device)
         generator.manual_seed(int(rng.integers(1 << 63)))
         history, masks = [], []
-        states = [] if scores is not None else None
+        states = _Snapshots(self, self.state) if scores is not None and self.trace_depth else None
         for start in range(0, cap, self.window):
             n = min(cap-start, self.window)
-            if start+n > runner.trace_depth:
+            if not runner.compact_traces and start+n > runner.trace_depth:
                 states = None
             running, overflow, bad = runner._window(n, generator, states, history, masks)
             if bad:
                 raise ArithmeticError('Invalid tensor rollout support, reward, link draw or terminal state')
+            if states is not None and runner.compact_traces:
+                states.pack(masks, finish=overflow or not running or start+n == cap)
+                if not states.fits(runner):
+                    states = None
             if overflow and runner.grow and start+n < cap:
                 runner, states = runner._expand(history, masks, states)
                 continue
@@ -230,6 +309,7 @@ class TensorRollout:
             # Overflowed rows freeze immediately after recording the triggering
             # jump. Resume every path from its own exact prefix, never redraw it.
             from .paths import rollout
+            del states, history, masks, records, valid
             return rollout(self.model, [self.obs]*batch, rng, cap, _prefix=episodes)
         if states is not None:
             scores.trace = TensorTrace(runner, episodes, states, records, valid)
@@ -243,7 +323,8 @@ class TensorRollout:
     def replay_trace(self, paths):
         """Reconstruct saved jumps without sampling or reusing old policy scores."""
         depth = max(p.size for p in paths)
-        if (len(paths) > self.batch or depth > self.trace_depth
+        rows = sum(p.size for p in paths) if self.compact_traces else depth * self.batch
+        if (len(paths) > self.batch or rows > self.trace_depth * self.batch
                 or any(p.obs != self.obs or not p.size for p in paths)):
             return None
         if self.replay is None or len(self.replay.actions) != len(paths):
@@ -297,23 +378,27 @@ class _ReplaySteps:
         for dst, src in zip(_fields(self.state), _fields(runner.initial)):
             dst.copy_(src[:len(paths)])
         self.bad.zero_()
-        states = []
-        for row in records:
-            states.append(tuple(x.clone() for x in _fields(self.state)))
+        valid = records[:, :, 0] >= 0
+        states = _Snapshots(runner, self.state)
+        for t, row in enumerate(records, 1):
+            states.save(self.state)
             self.actions.copy_(row)
             if self.graph is None:
                 self._advance()
             else:
                 self.graph.replay()
+            if runner.compact_traces:
+                states.pack(valid[:t], finish=t == depth)
         s = self.state
         unfinished = ((s.bits != 0) & (s.bits != s.obs.full)).any() | s.pending.any()
         overflow, invalid = torch.stack((s.overflow.any(), self.bad | unfinished)).tolist()
         if overflow and runner.grow:
+            del states
             return runner._wider_runner().replay_trace(paths)
         if invalid or overflow:
             # Let the sparse validator handle unrepresentable or malformed paths.
             return None
-        return TensorTrace(runner, paths, states, records, records[:, :, 0] >= 0)
+        return TensorTrace(runner, paths, states, records, valid)
 
 
 class TensorTrace:
@@ -322,8 +407,7 @@ class TensorTrace:
         self.runner, self.paths = runner, tuple(paths)
         visits = valid.flatten().nonzero().flatten()
         self.actions = records.flatten(0, 1).index_select(0, visits)[:, :3].long()
-        self.fields = [torch.stack(xs)[:, :len(paths)].flatten(0, 1).index_select(0, visits)
-                       for xs in zip(*states)]
+        self.fields = states.fields(len(paths), visits)
         # Scatter by trajectory depth, omitting any gap during buffer growth.
         depth = torch.arange(max(p.size for p in paths), device=valid.device)
         self.valid = depth[:, None] < valid.sum(0)
@@ -332,7 +416,7 @@ class TensorTrace:
 
     def _score(self, actions, *fields):
         r = self.runner
-        state = BatchedState(*fields, r.obs)
+        state = BatchedState(*(x.long() for x in fields[:3]), *fields[3:], r.obs)
         f = r.builder(state)
         lp, v = r.policy(f)
         kind, i, j = actions.unbind(1)

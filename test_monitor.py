@@ -32,7 +32,14 @@ def test_both_rmse_estimators_match_full_evaluation():
 def test_checkpoint_monitor(tmp_path, monkeypatch, capsys):
     ck = tmp_path / "model.pt"
     cfg = training_settings(load_config()["seeds"][0], device="cpu")
-    cfg.update(data="data/S4/test.jsonl", width=8, depth=1)
+    cfg.update(data="data/S4/test.jsonl", width=8, depth=1, wide_lineages=21, wide_intervals=56)
+    make_runner = monitor.make_runner
+
+    def check_runner(*args, **kwargs):
+        assert kwargs["wide_shape"] == (21, 56)
+        return make_runner(*args, **kwargs)
+
+    monkeypatch.setattr(monitor, "make_runner", check_runner)
     payload = dict(config=cfg, model=network(cfg).state_dict(), step=1000)
     torch.save(payload, ck)
     history = tmp_path / "monitor.jsonl"

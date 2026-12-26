@@ -1,18 +1,20 @@
 # ARGFlow
 
-Run `python fit.py` from this directory to train on S4 with the [default configuration](config.yaml). It uses the shared flow head, SubTB, compiled CUDA rollouts and 50,000 updates with cosine decay. Seed 1 writes to `results/runs/s4-shared-compiled-50k/train/1/default/`. To train the previous S5 setup, run `python fit.py --config configs/s5-5k.yaml`.
+Run `python fit.py` from this directory to train with the [default configuration](config.yaml). Check its observation and output path with `python fit.py --dry-run`. To select another profile, pass `--config configs/s5-5k.yaml` or `--config configs/s6-snp.yaml`.
 
 ## SNP-informed S6 GPU training
 
-The S6 configuration runs 5,000 updates on CUDA using tensor rollouts, 128 paths per update, SNP guidance with `snp_mix: 0.5` and `split_scale: 0.25`. Seed 1 writes to `results/runs/s6-snp-quarter-5k-b128/train/1/default/`. The 40-update pilot has a different run name. Keep its original YAML and checkout for resuming it because the trainer checks source hashes.
+The [S6 profile](configs/s6-snp.yaml) runs 5,000 updates on CUDA using compiled rollouts, 128 paths per update, SNP guidance with `snp_mix: 0.5` and `split_scale: 0.25`. Seed 1 writes to `results/runs/s6-snp-quarter-5k-b128-wide24x64/train/1/default/`. A matching checkpoint in that directory resumes automatically. Only one process can train a given seed and variant at a time.
+
+This profile targets an 80 GB A100. It allows up to 50,000 decisions per path and expands from 14 lineages with 16 intervals each to 24 lineages with 64 intervals each. Training saves compact traces up to 6 GiB each, rescores 2,048 visited states per chunk and starts checkpointing activations at 48 GiB.
 
 ```bash
-python -m pytest -q test_snp_bins.py
+python -m pytest -q test_snp_bins.py test_long_traces.py
 python fit.py --config configs/s6-snp.yaml --dry-run
 python fit.py --config configs/s6-snp.yaml
 ```
 
-The first 32 updates use 128 fresh paths each. Once the 4,096-path replay buffer fills, each update uses 96 fresh paths and 32 replayed paths. Training logs every 5 updates and saves a recovery checkpoint every 25. Every 500 updates it saves a model snapshot and checks 1,024 fresh histories in batches of 128. Repeat the training command to resume, or add `--seed 2` for a separate fit.
+The first 32 updates use 128 fresh paths each. Once the 4,096-path replay buffer fills, each update uses 96 fresh paths and 32 replayed paths. Training logs every 10 updates and saves a recovery checkpoint every 25. Every 500 updates it saves a model snapshot and checks 1,024 fresh histories in batches of 128. Add `--seed 2` for a separate fit.
 
 Set `training.snp_bins` to true to use observed SNP positions. Set `training.snp_mix` in [0, 1) to control the initial fraction of conditional breakpoint mass guided by conflicting SNPs. Zero starts from uniform links with the new neural features. The separate `training.split_scale` controls the proposal odds for recombination events. All three leave the physical rates and target unchanged. Start a fresh fit when changing modes. For direct sparse policy calls, use `State.initial(obs, snp_bins=model.snp_bins)`.
 
@@ -56,6 +58,8 @@ The default file is beside `fit.py`. A relative `--config` path starts in the di
 | `training.clip_mode`, `clip` | The supplied config uses `independent` with an L2 limit of 10 for each of the encoder, policy and flow parameter groups. Set `clip_mode: global` to apply one limit across the model. |
 | `training.replay_mode` | `high_weight` and `uniform_fifo` start when the buffer fills and sample without replacement. Other supported modes are `reservoir`, `length`, `count`, `reward`, `diverse` and `legacy`. |
 | `training.explore` | Number of fresh paths drawn from the base proposal. Exploration plus replay must fit in a batch, with at least one fresh path. |
+| `training.wide_lineages`, `training.wide_intervals` | Capacity of the expanded CUDA graph. Defaults to 20 lineages and 40 intervals per lineage. Available with either equal-width or SNP-informed breakpoint bins. |
+| `training.compact_traces` | Save only visited rows for tensor rescoring. Defaults to false. See [CUDA execution and memory](#cuda-execution-and-memory) for memory controls. |
 | `training.decay_steps`, `min_lr_ratio` | Cosine decay runs for `steps` updates when `decay_steps` is null. Rates stay at their configured floor after decay. Set `min_lr_ratio: 1.0` for constant rates. |
 | `training.log_every` | Report progress and write a metrics row every N updates and at the final or paused update. Zero disables routine training output, the metrics file and gradient probes. |
 | `training.probe_every` | Optional comparison of SubTB and TB gradients every N updates. Positive values add diagnostic rows to the metrics file. The default is zero. |
@@ -71,9 +75,10 @@ The trainer prints progress in groups that fit the terminal width. Redirected lo
 
 | Output | What it measures |
 |---|---|
-| `train.jsonl` every 25 steps | Loss and gradients on the training batch. Weight statistics use fresh policy draws from the reported update, before its optimizer step, across all microbatches. Replay and base-proposal exploration are excluded. |
-| `monitor.jsonl` every 1,000 steps | One independent bank of `evaluation.draws` new histories from the saved, updated model. With the supplied settings this is 1,024 draws. The final multi-bank evaluation remains separate. |
+| `train.jsonl` at `training.log_every` | Loss and gradients on the training batch. Weight statistics use fresh policy draws from the reported update, before its optimizer step, across all microbatches. Replay and base-proposal exploration are excluded. |
+| `monitor.jsonl` at `evaluation.monitor_every` | One independent bank of `evaluation.draws` new histories from the saved, updated model. With the supplied settings this is 1,024 draws. The final multi-bank evaluation remains separate. |
 
+- `update_seconds` measures the reported training update. With compact traces, `fresh_trace_mib` records the largest fresh trace for that update and `fresh_sparse_batches` counts the fresh microbatches that required sparse rescoring. The console shows this count as `sparse`.
 - `n` counts the fresh policy draws. `ess_frac` is ESS divided by N. `max_weight` is the largest normalized weight. Both are printed as percentages. `logw_var` is the sample variance of the ordered-path log weights, undefined for one draw. `log_z` is the log of the mean unnormalized importance weight. All weights include the exact link probability.
 - `grad`, `grad_encoder`, `grad_policy` and `grad_flow` are pre-clipping L2 norms for the reported update. `clip_fraction` counts the fraction of the last `clip_updates` updates that exceeded the limit. Independent clipping counts any group and stores each group's rate separately. Global clipping checks the whole model. Probes do not reset this interval.
 - `direct_tmrca_rmse` uses equally weighted histories and `snis_tmrca_rmse` uses normalized importance weights. Both measure the error of the estimated mean pairwise TMRCA over genomic spans, in units of 2Ne. Only the evaluator reads the matching simulated genealogy. Without truth both fields are null.
@@ -103,11 +108,19 @@ Tensor rollout supports one observation, up to 16 haplotypes, 64 sites, region l
 
 For long GPU fits, set `training.rollout_backend` to `compiled`. Inference has a separate `evaluation.rollout_backend` setting. Compilation requires a PyTorch installation with working CUDA Inductor and Triton support. The first call can take tens of seconds. Use `auto` for short jobs or when the compiler is unavailable. Evaluation reuses the captured graph across banks for each frozen model, resetting the state and random streams for every bank.
 
-Each batch starts with room for 16 intervals per lineage and the larger of 14 lineages or the sample size plus four. On overflow, a wider CUDA graph with 20 lineages and 40 intervals per lineage continues from the recorded jumps. Only frozen rows retry their exact transition. If the wider graph also overflows, the sparse environment finishes from the recorded prefixes. The decision cap applies to each complete path.
+Each batch starts with room for 16 intervals per lineage and the larger of 14 lineages or the sample size plus four. On overflow, an expanded graph continues from the recorded jumps. Only frozen rows retry their exact transition. If this graph also overflows, the sparse environment finishes from the recorded prefixes. The decision cap applies to each complete path.
+
+For any supported CUDA panel, set `wide_lineages` and `wide_intervals` under `training` to positive integers. Each dimension stays at least as large as its initial value. Replay uses the same limits, and monitoring and final sampling read them from the checkpoint. Older configurations and checkpoints default to 20 × 40. CPU and sparse rollouts ignore these settings.
+
+Increase `wide_lineages` for paths with more simultaneous lineages or `wide_intervals` for more segments per lineage. Larger buffers increase the cost of pair features. A long path with few lineages and segments may only need compact traces. Changing graph dimensions can change the random draw order, so use a new run name when tuning them.
 
 For training, the tensor backend saves pre-action states, reconstructs selected log probabilities from exact jumps and computes gradients in batches of up to `training.chunk` visited states. Replay sends recorded actions to CUDA in one batch and rebuilds their states with a transition graph. Both fresh and replayed paths use the current policy for gradients. Unsupported replay paths use the sparse validator and scorer.
 
-Reduce `training.chunk` if the gradient pass uses too much memory. Each padded snapshot history can use up to the smaller of 1,280 MiB or 1/48 of device memory. Longer paths fall back to sparse rescoring. Once live PyTorch allocations exceed the smaller of 16 GiB or one quarter of device memory, later tensor chunks use activation checkpointing. These thresholds do not bound peak allocation during a forward or backward pass.
+By default the trainer saves padded states. With `training.compact_traces: true`, it discards inactive rows in blocks of up to 128 steps, including during replay. It saves coordinates and descendant masks as signed 16-bit integers when both fit and restores them to 64 bits before scoring. The live state stays 64-bit. Compiled training in this mode also compiles the wider graph on demand.
+
+`training.trace_budget_mib` limits the stored states per trace (default 1,280 MiB), capped at one quarter of device memory for compact traces and 1/48 for padded traces. Exceeding this budget switches to sparse rescoring. Temporary buffers, concatenation, model activations and replay require additional memory.
+
+When live PyTorch allocations pass `training.activation_checkpoint_mib`, later chunks recompute activations during backward. The default threshold is the smaller of 16 GiB and one quarter of device memory. Explicit thresholds are capped at two thirds of device memory. Reduce the threshold or `training.chunk` if the gradient pass uses too much memory.
 
 Sparse CUDA training retains differentiable rollout scores until PyTorch allocations reach the smaller of 1 GiB or one eighth of device memory. It rescores other states in chunks. Independent evaluation audits always rebuild paths using the sparse environment.
 

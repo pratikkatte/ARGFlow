@@ -97,11 +97,13 @@ class ClipWindow:
 
 
 def progress_text(cfg, row):
+    timing = (f"  {row['update_seconds']:.2f}s/update  sparse {row['fresh_sparse_batches']}"
+              if 'fresh_sparse_batches' in row and 'update_seconds' in row else '')
     lengths = (f"  actions {row['mean_decisions']:.1f} mean / {row['longest']} max"
                if 'mean_decisions' in row else '')
     return progress_line(
         f"train seed {cfg['seed']}  step {row['step']}/{cfg['steps']}  "
-        f"{cfg['objective']} loss {row['loss']:.5g}  lr {row['lr']:.3g}  {row['seconds']:.1f}s",
+        f"{cfg['objective']} loss {row['loss']:.5g}  lr {row['lr']:.3g}  {row['seconds']:.1f}s{timing}",
         weight_text(row) + lengths,
         f"grad {row['grad']:.3g} (encoder {row['grad_encoder']:.3g}, "
         f"policy {row['grad_policy']:.3g}, flow {row['grad_flow']:.3g})",

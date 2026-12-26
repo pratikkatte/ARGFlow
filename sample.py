@@ -17,7 +17,7 @@ import multiprocessing
 import time
 
 from configuration import (ROOT, fit_directory, training_settings as configured_training_settings,
-                           check_training_sources, prefer_conda_packages, training_identity)
+                           check_training_sources, prefer_conda_packages, training_identity, wide_shape)
 from evaluation.run import evaluation_plan, validate_inputs
 
 if __name__ == '__main__':
@@ -203,10 +203,11 @@ def run_bank(seed, arm, rep, digest, device=DEVICE):
             limit = torch.cuda.get_device_properties(device).total_memory // 4
             while models and torch.cuda.memory_allocated(device) >= limit:
                 del models[next(iter(models))]
-        model = load_policy(ck, device=device)[0].requires_grad_(False)
+        model, settings = load_policy(ck, device=device)
+        model.requires_grad_(False)
         # Keep the captured rollout across banks. Each draw restores the
         # initial state, and each bank seeds its own random streams below.
-        models[model_key] = model, make_runner(model, [obs], BATCH, backend)
+        models[model_key] = model, make_runner(model, [obs], BATCH, backend, wide_shape=wide_shape(settings))
     model, runner = models[model_key]
     # Preserve the two NumPy streams for breakpoint links and times. CUDA
     # rollout uses Torch for actions, so reseed it per bank after model load.

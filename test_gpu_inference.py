@@ -34,13 +34,14 @@ def test_bank_device_and_reproducibility(tmp_path, monkeypatch, sampler_runtime,
     # At initialization the zero output heads give the analytic unit proposal.
     seed, arm = sample.SEEDS[0], sample.ARMS[0]
     cfg = configure(dict(training_settings(seed, device="cpu"), width=8, depth=1,
-                         mutation_base="unit", split_scale=1., amp=False))
+                         data="data/S4/test.jsonl", snp_bins=False, wide_lineages=22,
+                         wide_intervals=48, mutation_base="unit", split_scale=1., amp=False))
     ck = tmp_path / "tiny.pt"
     torch.save(dict(config=cfg, model=network(cfg).state_dict(), step=sample.STEP), ck)
     digest = sample.sha(ck)
     monkeypatch.setattr(sample, "checkpoint", lambda *args: ck)
     monkeypatch.setattr(sample, "models", {}, raising=False)
-    monkeypatch.setattr(sample, "obs", sample.read_data(sample.OBS)[0], raising=False)
+    monkeypatch.setattr(sample, "obs", sample.read_data(sample.ROOT / cfg["data"])[0], raising=False)
     monkeypatch.setattr(sample, "DRAWS", 16)
     monkeypatch.setattr(sample, "BATCH", 16)
     if device == "cuda":
@@ -48,6 +49,11 @@ def test_bank_device_and_reproducibility(tmp_path, monkeypatch, sampler_runtime,
 
     seen, runners = [], []
     rollout = sample.rollout
+    make_runner = sample.make_runner
+
+    def check_runner(*args, **kwargs):
+        assert kwargs["wide_shape"] == (22, 48)
+        return make_runner(*args, **kwargs)
 
     def check_rollout(model, *args, **kwargs):
         seen.append(next(model.parameters()).device.type)
@@ -59,6 +65,7 @@ def test_bank_device_and_reproducibility(tmp_path, monkeypatch, sampler_runtime,
         assert path.log_behavior == pytest.approx(result[0], abs=1e-8)
         return result
 
+    monkeypatch.setattr(sample, "make_runner", check_runner)
     monkeypatch.setattr(sample, "rollout", check_rollout)
     monkeypatch.setattr(sample, "path_check", check_density)
 

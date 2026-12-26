@@ -136,6 +136,7 @@ def test_named_evaluation_uses_trained_panel(tmp_path, monkeypatch):
         saved = training_settings(seed, config=cfg)
         saved.update(data="data/S4/test.jsonl", steps=777)
         del saved["clip_mode"]  # Older checkpoints always used global clipping.
+        del saved["wide_lineages"], saved["wide_intervals"]
         fit = Path(saved["out"])
         fit.mkdir(parents=True)
         (fit / "sources.json").write_text("{}")
@@ -147,6 +148,8 @@ def test_named_evaluation_uses_trained_panel(tmp_path, monkeypatch):
     assert plan["truth"] == "data/S4/truth/test.jsonl"
     assert plan["updates"] == 777
     assert plan["arms"]["default"]["clip_mode"] == "global"
+    assert plan["arms"]["default"]["wide_lineages"] == 20
+    assert plan["arms"]["default"]["wide_intervals"] == 40
     assert plan["evaluation"] == cfg["evaluation"]
     assert cfg["observation"] == "data/S5/test.jsonl"
 
@@ -157,9 +160,11 @@ def test_named_evaluation_uses_trained_panel(tmp_path, monkeypatch):
 
 
 def test_cpu_resume_and_replay(tmp_path):
-    # Fill the replay buffer at update 32, just before resuming.
+    # Use the small panel for 32 CPU updates, independent of the active GPU fit.
     cfg = yaml.safe_load(CONFIG.read_text())
-    cfg["training"].update(batch=8, accum=1, capacity=256, replay=2, explore=0,
+    cfg["observation"] = "data/S4/test.jsonl"
+    cfg["training"].update(wide_lineages=22, wide_intervals=48,
+                           batch=8, accum=1, capacity=256, replay=2, explore=0,
                            replay_mode="high_weight", steps=5000, decay_steps=None)
     path = tmp_path / "replay.yaml"
     path.write_text(yaml.safe_dump(cfg))
@@ -173,6 +178,7 @@ def test_cpu_resume_and_replay(tmp_path):
     assert [row['step'] for row in rows] == [25, 32, 33]
     assert saved['scheduler']['last_epoch'] == 33
     assert saved['config']['decay_steps'] == 5000
+    assert (saved['config']['wide_lineages'], saved['config']['wide_intervals']) == (22, 48)
     assert all((r['fresh'], r['replayed']) == (8, 0) for r in rows[:-1])
     assert (rows[-1]['fresh'], rows[-1]['replayed']) == (6, 2)
     assert len(saved['replay']['items']) == 256

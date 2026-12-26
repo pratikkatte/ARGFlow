@@ -13,8 +13,10 @@ CONFIG = ROOT / "config.yaml"
 # Defaults for options absent from older YAML files and checkpoints.
 ROLLOUT_BACKENDS = ("auto", "sparse", "tensor", "compiled")
 DEFAULT_ROLLOUT_BACKEND = "auto"
+TRACE_DEFAULTS = dict(compact_traces=False, trace_budget_mib=1280, activation_checkpoint_mib=None,
+                      wide_lineages=20, wide_intervals=40)
 TRAINING_DEFAULTS = dict(snp_bins=False, snp_mix=0.5, objective="SubTB", flow="shared", accum=1, split_scale=1., clip_mode="global",
-                         rollout_backend=DEFAULT_ROLLOUT_BACKEND,
+                         rollout_backend=DEFAULT_ROLLOUT_BACKEND, **TRACE_DEFAULTS,
                          decay_steps=None, min_lr_ratio=.1, snapshot_every=500, probe_every=0)
 LOG_SETTINGS = ("log_every", "probe_every")
 TRAINING_KEYS = ("device threads steps width depth pair_features flow_prior mutation_base amp "
@@ -100,12 +102,16 @@ def configure(options):
     cfg = {**TRAINING_DEFAULTS, **options}
     if cfg["decay_steps"] is None:
         cfg["decay_steps"] = cfg["steps"]
-    _counts(cfg, "threads steps decay_steps width depth batch accum chunk cap save_every")
+    _counts(cfg, "threads steps decay_steps width depth batch accum chunk cap save_every trace_budget_mib")
+    _counts(cfg, "wide_lineages wide_intervals")
+    if cfg["activation_checkpoint_mib"] is not None:
+        _counts(cfg, "activation_checkpoint_mib")
     _counts(cfg, "capacity replay explore snapshot_every log_every probe_every", minimum=0)
     if cfg["width"] < 2:
         raise ValueError("width must be at least two")
-    if any(type(cfg[k]) is not bool for k in ("amp", "pair_features", "flow_prior", "snp_bins")):
-        raise ValueError("Use true or false for amp, pair_features, flow_prior and snp_bins")
+    for key in ("amp", "pair_features", "flow_prior", "snp_bins", "compact_traces"):
+        if type(cfg[key]) is not bool:
+            raise ValueError(f"Use true or false for {key}")
     for key, choices in {
         "device": ("cpu", "cuda"),
         "clip_mode": ("independent", "global"),
@@ -243,7 +249,7 @@ def evaluation_plan():
 def normalize_checkpoint(recorded):
     """Translate historical checkpoints for comparison without rewriting their metadata."""
     recorded = {"snp_bins": False, "snp_mix": 0.5, "files": LEGACY_FILES, "rollout_backend": DEFAULT_ROLLOUT_BACKEND,
-                "clip_mode": TRAINING_DEFAULTS["clip_mode"], **recorded}
+                "clip_mode": TRAINING_DEFAULTS["clip_mode"], **TRACE_DEFAULTS, **recorded}
     if "arm" not in recorded:
         return recorded
     old = dict(recorded)
@@ -252,6 +258,11 @@ def normalize_checkpoint(recorded):
         if old.pop(key, None) != value:
             raise ValueError(f"Unsupported legacy checkpoint setting {key}")
     return {**TRAINING_DEFAULTS, **old}
+
+
+def wide_shape(settings):
+    """Use the same expanded graph for training, replay and checkpoint evaluation."""
+    return tuple(settings.get(k, TRACE_DEFAULTS[k]) for k in ("wide_lineages", "wide_intervals"))
 
 
 def training_identity(settings):
