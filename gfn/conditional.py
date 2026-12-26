@@ -185,8 +185,15 @@ def conditional_loss(model, paths, q, k, *, pairs, chunk, rng, traces=()):
         end = start + len(trace.paths)
         if trace.runner.model is not model or trace.paths != tuple(paths[start:end]):
             raise ValueError('Conditional trace and training paths differ')
-        values, positions[start:end] = _tensor_losses(
-            trace, q[start:end], k[start:end], positions[start:end], chunk)
+        selected = positions[start:end]
+        # Oversized paths have only a prefix in the trace. Retain their
+        # original sampled positions for the full sparse path below.
+        for i in trace.sparse_rows:
+            selected[i] = ()
+        values, pending = _tensor_losses(trace, q[start:end], k[start:end], selected, chunk)
+        for i in trace.sparse_rows:
+            pending[i] = positions[start+i]
+        positions[start:end] = pending
         losses.append(values)
         start = end
     if any(positions):

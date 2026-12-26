@@ -12,15 +12,22 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from configuration import ROOT
+from configuration import ROOT, load_config
 from environment import Observation, read_data
 from experiments.s4_conditional import reference_eval as ref
 from experiments.s4_conditional.evaluate import evaluate
 from training import read_checkpoint
 
-RUN = ROOT / 'results/runs/s4-ess-5k-b8'
+RUN = (ROOT / 'results/runs/s4-ess-5k-b8').resolve()
+REPORTS = RUN / 'adaptive-ess-reports'
+ARMS = ('subtb', 'conditional', 'ess', 'prefix', 'adaptive-ess')
 MASTERS = (552703, 938117, 713269, 306143)
 BANKS, DRAWS, BATCH, STEP = 8, 1024, 8, 5000
+
+
+def adaptive_gamma():
+    """Use the same adaptive target for diagnostics on every frozen policy."""
+    return load_config(ROOT / 'configs/s4-adaptive-ess-5k.yaml')['training']['ess_gamma']
 
 
 def validate_masters(masters):

@@ -1,13 +1,12 @@
-# S4 CPU conditional path matching. See configs/s4-subtb-5k.yaml for the matched control.
-# The previous CUDA profile is preserved in configs/s6-50k.yaml.
-seeds: [17, 27, 37, 47, 57]
-all_seeds: false                 # false runs just the first listed seed
-observation: data/S4/test.jsonl
+# S6 ConditionalSubTB with adaptive tempering on fresh policy draws.
+# For a small CPU fit, pass --config configs/s4-adaptive-ess-5k.yaml.
+seeds: [1]
+all_seeds: false
+observation: data/S6/test.jsonl
 
-# Absolute paths or paths relative to fit.py.
 output_dir: results
-run: s4-ess-5k-b8
-variant: conditional                # A label for this model
+run: s6-snp-quarter-adaptive-ess-5k-b128-wide24x64
+variant: adaptive-ess
 paths:
   runs: runs                    # Use "." to put named runs directly under output_dir
   train: train                  # Directory for checkpoints and training logs
@@ -18,56 +17,62 @@ paths:
   history: train.jsonl          # Training metrics
 
 training:
-  device: cpu                  # cpu or cuda
-  rollout_backend: sparse
+  device: cuda
+  rollout_backend: compiled
+  wide_lineages: 24
+  wide_intervals: 64  # Per lineage, after the initial 14 x 16 graph overflows.
+  compact_traces: true  # Save only visited states, with lossless int16 fields on S6.
+  trace_budget_mib: 6144  # Per trace. Activations and scratch space use additional memory.
+  activation_checkpoint_mib: 49152  # Recompute later chunks above 48 GiB on the 80 GB A100.
   threads: 1
   steps: 5000
   width: 32
   depth: 2
   pair_features: true
-  flow: shared                  # shared, action_pool, detached, separate or source
+  flow: shared
   flow_prior: true
-  mutation_base: unit           # unit or physical
-  split_scale: 1.0              # Multiplier on proposal recombination odds
-  amp: false                    # BF16 on supported GPUs
-
-  objective: ConditionalSubTB   # SubTB with conditional KL on legal adjacent swaps
-  conditional_weight: 10.0      # Multiplier on mean forward KL
-  conditional_pairs: 8          # Positions tried per path, sampled without replacement
-  ess_weight: 0.0               # Set to 1 for the ESS study and choose a new variant
-  ess_prefix_mix: 0.0           # Share assigned to early decisions (0.5 in the prefix study)
-  lam: 0.99                     # Geometric weighting for SubTB and Hybrid
-  tb_weight: 0.0                # Hybrid adds this multiple of TB to SubTB
-  lr: 0.001                     # Adam learning rate for encoder and policy
+  mutation_base: unit
+  snp_bins: true
+  snp_mix: 0.5
+  split_scale: 0.25
+  amp: false
+  objective: ConditionalSubTB
+  conditional_weight: 10.0
+  conditional_pairs: 8
+  ess_weight: 1.0
+  ess_prefix_mix: 0.0  # Use complete histories for the ESS penalty.
+  ess_gamma: 0.1  # Keep the ESS of tempered weights above 10% of fresh draws.
+  lam: 0.99
+  tb_weight: 0.0
+  lr: 0.001
   flow_lr: 0.002
-  decay_steps: null             # null uses steps for the cosine schedule
-  min_lr_ratio: 0.1             # Fraction of the initial rates at the end of decay
-  clip_mode: independent        # independent (encoder, policy, flow) or global
-  clip: 10.0                    # L2 limit per group or across all parameters
-
-  batch: 8                      # Paths per microbatch, including replay
-  accum: 1                      # Microbatches per optimizer update
-  explore: 0                    # Fresh paths drawn from the base proposal
-  replay: 2                     # Set to 0 to disable replay
-  replay_mode: high_weight      # high_weight or uniform_fifo, see README for others
-  capacity: 256
-  replay_top_fraction: 0.10     # Eligible fraction for high_weight replay
-  chunk: 512                   # States per neural rescoring call
-  cap: 10000                    # Maximum decisions per trajectory
-  save_every: 100                # Recovery checkpoint interval
-  snapshot_every: 500           # Save every 500 updates
-  log_every: 25                 # Console and JSONL interval, 0 disables both
-  probe_every: 0                # Optional extra gradient comparisons every N steps
-
+  decay_steps: null  # Use all 5,000 updates for cosine decay.
+  min_lr_ratio: 0.1
+  clip_mode: independent
+  clip: 100.0
+  batch: 128
+  accum: 1
+  explore: 0
+  replay: 32  # Included in the batch once the replay buffer is full.
+  replay_mode: high_weight
+  capacity: 4096
+  replay_top_fraction: 0.1
+  chunk: 2048  # Bound pair-feature scratch space on the wider graph.
+  cap: 50000  # Maximum decisions per path, independent of the update count.
+  save_every: 25
+  snapshot_every: 500
+  log_every: 1  # Record every update to capture rare weight spikes.
+  progress_every: 10  # Console and W&B.
+  probe_every: 0
 # Paired evaluation after training.
 evaluation:
-  monitor_every: 0  # Evaluate independent banks after training.
-  device: cpu
-  rollout_backend: sparse
-  master: 552703
+  monitor_every: 500
+  device: cuda
+  rollout_backend: auto
+  master: 63021
   key_step: 5000
-  banks: 8
+  banks: 10
   draws: 1024
-  batch: 8
-  cap: 10000
+  batch: 128
+  cap: 50000
   paired_keys: true

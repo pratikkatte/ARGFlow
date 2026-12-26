@@ -3,9 +3,9 @@
 Run python -m experiments.s4_ess5k.fresh_gradients --workers 4 after evaluation.
 To add a fit group use an arm name and --append. This regenerates the first
 four evaluation banks, checks every weight and path length, and writes no
-histories. Discard 256 warmup draws from scoring but retain their weights
-for the first rolling window. Freeze each policy. Compare the same 3,840
-fresh paths grouped by rank under each loss, including the hypothetical
+histories. Skip the first 256 draws to match the archived diagnostic sample.
+Compare the same 3,840 fresh paths grouped by rank under each loss at
+each frozen policy, including the hypothetical
 whole-sample gradient. No conditional matching or optimizer updates here.
 
 Norm share is ||sum of gradients for group|| divided by the sum of the three
@@ -22,18 +22,17 @@ from torch.nn.functional import pad
 
 from configuration import ROOT
 from environment import read_data
-from experiments.s4_ess5k.evaluate import RUN, STEP, BANKS, BATCH, DRAWS, digest
-from experiments.s4_ess5k.gradients import TAILS, add_gradient_stats, run
+from experiments.s4_ess5k.evaluate import RUN, STEP, BANKS, BATCH, DRAWS, adaptive_gamma, digest
+from experiments.s4_ess5k.gradients import TAILS, adaptive_batches, add_gradient_stats, run
 from gfn.ess import ess_loss
 from gfn.objectives import subtb
-from gfn.rolling import rolling_loss, window_scale
 from importance import log_weights
 from training import load_policy
 from training.paths import rescore, rollout
 
 MASTER, KEEP_BANKS = 552703, 4
-WINDOW, FRESH, BLOCK, TAIL = 256, 6, 48, 39
-N = KEEP_BANKS * DRAWS - WINDOW
+OFFSET, FRESH, BLOCK, TAIL = 256, 6, 48, 39
+N = KEEP_BANKS * DRAWS - OFFSET
 
 
 def load_fit(seed, arm):
@@ -55,7 +54,7 @@ def load_fit(seed, arm):
 
 
 def regenerate(model, cfg, obs, data):
-    assert N % BLOCK == BLOCK % BATCH == BLOCK % FRESH == WINDOW % BATCH == 0
+    assert N % BLOCK == BLOCK % BATCH == BLOCK % FRESH == OFFSET % BATCH == 0
     for bank in range(KEEP_BANKS):
         for start in range(0, DRAWS, BATCH):
             i = bank*DRAWS + start
@@ -73,17 +72,17 @@ def measure(seed, arm):
     model, cfg, obs, data = load_fit(seed, arm)
     params = [p for p in model.parameters() if p.requires_grad]
     paths = regenerate(model, cfg, obs, data)
-    history = [next(paths) for _ in range(WINDOW)]
-    logw = torch.from_numpy(data['logw'][WINDOW:])
+    for _ in range(OFFSET):
+        next(paths)
+    logw = torch.from_numpy(data['logw'][OFFSET:])
     pi, pi2 = logw.softmax(0), (2*logw).softmax(0)
     ranks = logw.argsort(stable=True)
     labels = torch.ones(N, dtype=torch.long)
     labels[ranks[:TAIL]], labels[ranks[-TAIL:]] = 0, 2
-    scales = torch.tensor([window_scale(data['logw'][i:i+FRESH], data['logw'][i-WINDOW:i].tolist())
-                           for i in range(WINDOW, WINDOW+N, FRESH)], dtype=torch.double)
+    gamma = adaptive_gamma()
     local = (2*logw).view(-1, FRESH).softmax(1)
     mini_pi2 = local.flatten() / len(local)
-    rolling_pi2 = (local * scales[:, None]).flatten() / scales.sum()
+    adaptive_mass = torch.zeros_like(logw)
     groups = torch.arange(BLOCK) // FRESH
     losses = torch.zeros(N, dtype=torch.double)
     gradients = {}
@@ -101,16 +100,14 @@ def measure(seed, arm):
         per_row = subtb(delta.masked_fill(~mask, 0.), mask, cfg['lam'])
         losses[sl] = per_row.detach()
         terms = dict(subtb=per_row.mean(), ess6=ess_loss(q, k, v, mask, groups, BLOCK),
+                     adaptive=adaptive_batches(q, k, mask, block, gamma, FRESH),
                      prefix6=ess_loss(q, k, v, mask, groups, BLOCK, .5))
         coeffs = {key: torch.autograd.grad(value * (BLOCK/N), q, retain_graph=True)[0]
                   for key, value in terms.items()}
         coeffs['pooled'] = (1/N - pi2[sl,None]) * mask
-        mult = scales[i//FRESH:(i+BLOCK)//FRESH].repeat_interleave(FRESH)
-        coeffs['rolling'] = coeffs['ess6'] * mult[:, None]
-        if i == 0:
-            baseline, _ = rolling_loss(q, k, v, mask, block[:FRESH], history, WINDOW)
-            exact, = torch.autograd.grad(baseline * (FRESH/N), q, retain_graph=True)
-            torch.testing.assert_close(coeffs['rolling'][:FRESH], exact[:FRESH])
+        # Every path has a first action. Recover its positive training mass
+        # from the derivative 1/N - p_i / (N/FRESH) at that position.
+        adaptive_mass[sl] = 1/N - coeffs['adaptive'][:, 0]
         for key, coeff in coeffs.items():
             if key not in gradients:
                 gradients[key] = torch.zeros(3, sum(p.numel() for p in params), dtype=torch.double)
@@ -127,7 +124,7 @@ def measure(seed, arm):
                          fraction=float(ix.sum())/N, weight_share=float(pi[ix].sum()),
                          squared_weight_share=float(pi2[ix].sum()),
                          minibatch_squared_weight_share=float(mini_pi2[ix].sum()),
-                         rolling_squared_weight_share=float(rolling_pi2[ix].sum()),
+                         adaptive_weight_share=float(adaptive_mass[ix].sum()),
                          subtb_loss_share=float(losses[ix].sum()/losses.sum()),
                          subtb_mean_loss=float(losses[ix].mean()), max_rescore_error=max_error))
     for key, parts in gradients.items():

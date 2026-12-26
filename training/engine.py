@@ -130,10 +130,10 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
     conditional = cfg['objective'] == 'ConditionalSubTB'
     if conditional:
         from gfn.conditional import conditional_loss
-    if cfg['ess_weight']:
+    if cfg['ess_gamma']:
+        from gfn.adaptive import adaptive_loss
+    elif cfg['ess_weight']:
         from gfn.ess import ess_loss
-    if cfg['ess_window']:
-        from gfn.rolling import rolling_loss
     kind = 'SubTB' if conditional else cfg['objective']
     device=torch.device(cfg['device'])
     gpu=device.type=='cuda'
@@ -168,8 +168,9 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
     out=Path(cfg['out'])
     files=cfg['files']
     recovery=out/files['latest']
-    replay=Replay(cfg['capacity'],cfg['replay_mode'],cfg['replay_top_fraction'])
+    replay = Replay(cfg['capacity'], cfg['replay_mode'], cfg['replay_top_fraction'])
     interval = cfg['log_every']
+    progress = cfg['progress_every'] or interval
     clips = ClipWindow(cfg, device, saved.get('clip_window') if resume else None) if interval else None
     if not interval or len(observations) != 1:
         if interval and monitor_every:
@@ -226,10 +227,11 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
             opt.zero_grad(set_to_none=True)
             fresh, losses = [], []
             replayed = 0
-            sparse_batches = trace_bytes = 0
+            sparse_batches = sparse_paths = trace_bytes = 0
             probe = interval and cfg['probe_every'] and it % cfg['probe_every'] == 0
             probes = None
-            aux_losses, ess_losses, pair_count, scale_sum = [], [], 0, 0.
+            aux_losses, ess_losses, pair_count = [], [], 0
+            beta_sum = tempered_ess_sum = 0.
             for micro in range(cfg['accum']):
                 reused = replay.draw(cfg['replay'], rng)
                 replayed += len(reused)
@@ -245,7 +247,10 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                 if runner is not None and runner.compact_traces:
                     if scores.trace is None:
                         sparse_batches += 1
+                        sparse_paths += len(paths)
                     else:
+                        sparse_batches += bool(scores.trace.sparse_rows)
+                        sparse_paths += len(scores.trace.sparse_rows)
                         trace_bytes = max(trace_bytes, sum(x.nbytes for x in scores.trace.fields))
                 batch = paths + reused
                 traces = []
@@ -281,10 +286,11 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                     pair_count += count
                     loss = loss + cfg['conditional_weight'] * aux
                 if cfg['ess_weight']:
-                    if cfg['ess_window']:
-                        penalty, scale = rolling_loss(q, k, v, mask, paths[:n_policy],
-                                                      replay.items, cfg['ess_window'])
-                        scale_sum += scale
+                    if cfg['ess_gamma']:
+                        penalty, beta, effective = adaptive_loss(q, k, mask, paths[:n_policy],
+                                                                  cfg['ess_gamma'])
+                        beta_sum += beta
+                        tempered_ess_sum += effective
                     else:
                         penalty = ess_loss(q, k, v, mask, groups, n_policy, cfg['ess_prefix_mix'])
                     ess_losses.append(penalty.detach())
@@ -314,8 +320,9 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                 if conditional or ess_losses:
                     row['subtb_loss'] = mean_loss
                 if ess_losses:
-                    if cfg['ess_window']:
-                        row['ess_scale'] = scale_sum / len(ess_losses)
+                    if cfg['ess_gamma']:
+                        row['ess_beta'] = beta_sum / len(ess_losses)
+                        row['ess_tempered'] = tempered_ess_sum / len(ess_losses)
                     row['ess_loss'] = torch.stack(ess_losses).mean().item()
                     row['subtb_loss'] -= cfg['ess_weight'] * row['ess_loss']
                 if conditional:
@@ -327,12 +334,13 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                 row.update({'grad_'+name: value.item() for name, value in raw.items()})
                 row.update(_memory_metrics(device))
                 if runner is not None and runner.compact_traces:
-                    row.update(fresh_trace_mib=trace_bytes / 2**20, fresh_sparse_batches=sparse_batches)
+                    row.update(fresh_trace_mib=trace_bytes / 2**20, fresh_sparse_batches=sparse_batches,
+                               fresh_sparse_paths=sparse_paths)
                 if probe:
                     row.update(probe_stats(probes / cfg['accum'], parameters))
                 history.append(row)
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
-                if report:
+                if report and (it % progress == 0 or it == end):
                     print(progress_text(cfg, row), flush=True)
             due = bool(monitor_every and it % monitor_every == 0)
             save(it, monitor=due)

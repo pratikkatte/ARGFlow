@@ -1,42 +1,36 @@
 # ARGFlow
 
-## S4 CPU training
+## S6 with adaptive ESS
 
-The [default configuration](config.yaml) trains S4 with `ConditionalSubTB`, batch size 8 and 5,000 updates. The second-moment loss is opt-in. It selects seed 17. Use `--all-seeds` for all five seeds. Existing fits resume automatically. Set a distinct `ARGFLOW_RUN` to start again.
+The [default configuration](config.yaml) trains ConditionalSubTB with an adaptive ESS penalty on S6. It uses seed 1, SNP-informed breakpoints, `snp_mix: 0.5`, `split_scale: 0.25` and 5,000 CUDA updates. The [S6 profile](configs/s6-snp-adaptive-ess.yaml) also offers seed 2 via `--seed 2`. Use [S4](configs/s4-adaptive-ess-5k.yaml) for a small CPU fit.
 
 ```bash
 python fit.py --dry-run
 python fit.py
-python fit.py --config configs/s4-subtb-5k.yaml
-python fit.py --config configs/s4-ess-5k.yaml
-python fit.py --config configs/s4-prefix-5k.yaml
-python fit.py --config configs/s4-rolling-5k.yaml
+python fit.py --config configs/s6-snp-adaptive-ess.yaml --seed 2
+python fit.py --config configs/s5-snp-adaptive-ess.yaml
+python fit.py --config configs/s4-adaptive-ess-5k.yaml
 ```
 
-The five fits use separate variant directories. See the [5,000-step ESS comparison](experiments/s4_ess5k/README.md) and the [earlier 2,000-step study](experiments/s4_conditional/README.md) for results and evaluation commands. For the previous S6 GPU default, run `python fit.py --config configs/s6-50k.yaml`. The [S5](configs/s5-5k.yaml) and [SNP-informed S6](configs/s6-snp.yaml) configurations retain their original objectives.
+The default fit lives in `results/runs/s6-snp-quarter-adaptive-ess-5k-b128-wide24x64/train/1/adaptive-ess/`. Repeating the command resumes a matching checkpoint. Use a distinct run name to start a new fit, for example `ARGFLOW_RUN=s6-repeat python fit.py --wandb`.
 
-## SNP-informed S6 GPU training
+The S6 profile targets an 80 GB A100. It uses compiled rollouts, a cap of 50,000 decisions per path and 6 GiB per compact trace. Each update starts with a 14 × 16 graph and can expand to 24 × 64 and then 32 × 128. Training saves a local metrics row every update, reports to the console and optional W&B tracker every 10 updates, and saves a recovery checkpoint every 25. Every 500 updates it saves a snapshot and evaluates 1,024 fresh histories.
 
-The [S6 profile](configs/s6-snp.yaml) runs 5,000 updates on CUDA using compiled rollouts, 128 paths per update, SNP guidance with `snp_mix: 0.5` and `split_scale: 0.25`. Seed 1 writes to `results/runs/s6-snp-quarter-5k-b128-wide24x64/train/1/default/`. A matching checkpoint in that directory resumes automatically. Only one process can train a given seed and variant at a time.
+### How adaptive ESS works
 
-This profile targets an 80 GB A100. It allows up to 50,000 decisions per path and expands from 14 lineages with 16 intervals each to 24 lineages with 64 intervals each. Training saves compact traces up to 6 GiB each, rescores 2,048 visited states per chunk and starts checkpointing activations at 48 GiB.
+The default objective is $L_{\mathrm{SubTB}} + 10\,L_{\mathrm{KL}} + L_{\mathrm{adaptive\ ESS}}$. The ESS term uses only fresh policy paths in each microbatch. Group paths by observation and skip groups with fewer than two draws. For a group of $N$ log importance weights $\ell_i$, use the temperature search from [Choi et al., Equation 15](https://arxiv.org/pdf/2510.11711#page=6) on **squared** weights. Choose the largest $\beta\in[0,1]$ satisfying
 
-```bash
-python -m pytest -q test_snp_bins.py test_long_traces.py
-python fit.py --config configs/s6-snp.yaml --dry-run
-python fit.py --config configs/s6-snp.yaml
-```
+$$p_i(\beta)=\operatorname{softmax}(2\beta\ell)_i,\qquad \frac{1}{\sum_i p_i(\beta)^2}\geq\gamma N.$$
 
-The first 32 updates use 128 fresh paths each. Once the 4,096-path replay buffer fills, each update uses 96 fresh paths and 32 replayed paths. Training logs every 10 updates and saves a recovery checkpoint every 25. Every 500 updates it saves a model snapshot and checks 1,024 fresh histories in batches of 128. Add `--seed 2` for a separate fit.
+Hold $\beta$ fixed during backpropagation. The [loss](gfn/adaptive.py) gives a derivative of $1/N-p_i(\beta)$ with respect to each path log probability within the group. At $\beta=1$ this recovers the full second-moment gradient. Smaller values spread the gradient across more paths.
 
-For conditional SubTB with rolling ESS, use the [S6 rolling profile](configs/s6-snp-rolling.yaml) or [S5 rolling profile](configs/s5-snp-rolling.yaml). Each has its own output directory. For a short S6 check that reaches the first replay update, run
+- `ess_beta` records the chosen inverse temperature. It can increase or decrease from batch to batch.
+- `ess_tempered` counts effective draws for this training term. With `ess_gamma: 0.1`, its floor is 12.8 for the first 32 updates (128 fresh paths). Once the 4,096-path buffer fills, the floor is 9.6 (96 fresh paths and 32 replayed from the top decile). S4 uses $\gamma=0.25$ because only six fresh paths remain after replay starts.
+- `ess_frac`, `max_weight` and independent checkpoint evaluations use the original importance weights. The training floor makes no guarantee about these metrics.
 
-```bash
-python -m pytest -q test_conditional_tensor.py test_ess_loss.py
-python fit.py --config configs/s6-snp-rolling.yaml --test-dir smoke-s6-rolling --stop 33
-```
+For ordinary SubTB, use [S6 SubTB](configs/s6-snp.yaml) or [S4 SubTB](configs/s4-subtb-5k.yaml). S4 also has [conditional KL only](configs/s4-conditional-5k.yaml), [untempered ESS](configs/s4-ess-5k.yaml) and [prefix ESS](configs/s4-prefix-5k.yaml) controls. See the [S4 comparison](experiments/s4_ess5k/README.md) for evaluation commands and historical results.
 
-The JSONL log records `conditional_pairs` (legal swaps), `conditional_kl`, `ess_loss` and `ess_scale`. The rolling term compares fresh draws only. Its scale uses their recorded importance weights and up to 4,096 earlier draws in arrival order.
+### Breakpoint proposals
 
 Set `training.snp_bins` to true to use observed SNP positions. Set `training.snp_mix` in [0, 1) to control the initial fraction of conditional breakpoint mass guided by conflicting SNPs. Zero starts from uniform links with the new neural features. The separate `training.split_scale` controls the proposal odds for recombination events. All three leave the physical rates and target unchanged. Start a fresh fit when changing modes. For direct sparse policy calls, use `State.initial(obs, snp_bins=model.snp_bins)`.
 
@@ -52,14 +46,14 @@ python fit.py --dry-run
 python fit.py
 ```
 
-The dry run validates the observations and prints the effective settings and parameter count without creating checkpoints. The supplied config trains one seed on CPU. Change `seeds` to run more fits. Use `training.device: cpu` for CPU training. You can also run `./fit.py` with an activated Python environment.
+The dry run validates the observations and prints the effective settings and parameter count without creating checkpoints. The supplied config trains one seed on CUDA. Change `seeds` to run more fits. Use `training.device: cpu` for CPU training. You can also run `./fit.py` with an activated Python environment.
 
 When the active Conda environment contains PyTorch, `fit.py` and `sample.py` prefer its packages over the per-user installation in `~/.local`. Packages installed only in the user directory remain available. This affects only those commands.
 
 To try a few updates in a separate directory or use a different YAML file, run
 
 ```bash
-python fit.py --device cpu --stop 3 --test-dir smoke-cpu
+python fit.py --config configs/s4-adaptive-ess-5k.yaml --stop 3 --test-dir smoke-cpu
 cp config.yaml my-fit.yaml
 # Edit my-fit.yaml, including the run name, before launching.
 python fit.py --config my-fit.yaml
@@ -75,20 +69,21 @@ The default file is beside `fit.py`. A relative `--config` path starts in the di
 | `seeds`, `all_seeds` | List one or more distinct nonnegative integers. With `all_seeds: true`, training runs every listed seed in order. Set it to false for just the first seed. `--seed`, `--seed-index` or `--all-seeds` overrides the selection. |
 | `output_dir`, `run`, `variant` | Choose the output root, an optional run name and a model label. A named run adds `<paths.runs>/<run>/` under the output root. |
 | `training.objective` | Choose `SubTB`, `ConditionalSubTB`, `Hybrid`, `DB`, `TB` or `VI`. Use `Hybrid` to add `tb_weight` times TB to SubTB. VI needs `replay: 0` and `explore: 0`. |
-| `training.conditional_weight` | Multiplier on forward KL for `ConditionalSubTB` only. Set to zero for the same gradients as SubTB. Choose `SubTB` to skip all extra scoring. |
+| `training.conditional_weight` | Multiplier on forward KL for `ConditionalSubTB` only. Set to zero to disable the KL term. Choose `SubTB` to skip swap scoring. |
 | `training.conditional_pairs` | Maximum number of adjacent positions tried per path, sampled without replacement. Illegal swaps are skipped. |
-| `training.ess_weight` | Nonnegative scaling of the second-moment penalty for `SubTB` or `ConditionalSubTB`. Zero disables the penalty. Use at least two fresh policy draws of the same observation per microbatch. |
+| `training.ess_weight` | Nonnegative scaling of the second-moment penalty for `SubTB` or `ConditionalSubTB`. Set both `ess_weight` and `ess_gamma` to zero to disable the default penalty. Use at least two fresh policy draws of the same observation per microbatch. |
 | `training.ess_prefix_mix` | Fraction of the penalty assigned to prefixes at jumps 1, 4, 8 and 16. Zero uses complete paths only. Prefix estimates use the detached successor flow. |
-| `training.ess_window` | Number of past FIFO draws used to scale the full-trajectory penalty. The rolling profiles use 256 on S4 and 4,096 on S5 and S6. Zero uses only the current microbatch. |
+| `training.ess_gamma` | Minimum ESS fraction of tempered squared weights. Zero disables tempering. A positive value up to 1 requires positive `ess_weight` and zero `ess_prefix_mix`. |
 | `training.flow` | Choose `shared` for the state summary, `action_pool` to add legal action embeddings, `detached` to block flow gradients to the encoder, `separate` for a second encoder, or `source` for source-only predictions. |
 | `training.batch`, `accum` | Each update averages gradients over `accum` microbatches of `batch` paths each. The replay and exploration counts apply to each microbatch. |
-| `training.clip_mode`, `clip` | The supplied config uses `independent` with an L2 limit of 10 for each of the encoder, policy and flow parameter groups. Set `clip_mode: global` to apply one limit across the model. |
+| `training.clip_mode`, `clip` | The supplied config uses `independent` with an L2 limit of 100 for each of the encoder, policy and flow parameter groups. Set `clip_mode: global` to apply one limit across the model. |
 | `training.replay_mode` | `high_weight` and `uniform_fifo` start when the buffer fills and sample without replacement. Other supported modes are `reservoir`, `length`, `count`, `reward`, `diverse` and `legacy`. |
 | `training.explore` | Number of fresh paths drawn from the base proposal. Exploration plus replay must fit in a batch, with at least one fresh path. |
 | `training.wide_lineages`, `training.wide_intervals` | Capacity of the expanded CUDA graph. Defaults to 20 lineages and 40 intervals per lineage. Available with either equal-width or SNP-informed breakpoint bins. |
 | `training.compact_traces` | Save only visited rows for tensor rescoring. Defaults to false. See [CUDA execution and memory](#cuda-execution-and-memory) for memory controls. |
 | `training.decay_steps`, `min_lr_ratio` | Cosine decay runs for `steps` updates when `decay_steps` is null. Rates stay at their configured floor after decay. Set `min_lr_ratio: 1.0` for constant rates. |
-| `training.log_every` | Report progress and write a metrics row every N updates and at the final or paused update. Zero disables routine training output, the metrics file and gradient probes. |
+| `training.log_every` | Write a local metrics row every N updates and at the final or paused update. Zero disables routine training output, the metrics file and gradient probes. |
+| `training.progress_every` | Optionally limit console and W&B training reports to a positive multiple of `log_every`. Evaluation reports keep their own schedule. Use `wandb_metrics.py --every 10` to apply the same interval when following a legacy fit separately. |
 | `training.probe_every` | Optional comparison of SubTB and TB gradients every N updates. Positive values add diagnostic rows to the metrics file. The default is zero. |
 | `evaluation.monitor_every` | Check the updated policy every N steps in a separate process. Defaults to 1,000 when the evaluation section supplies `master`, `draws` and `batch`. Set to zero or omit the evaluation section to disable checks. |
 
@@ -98,7 +93,7 @@ Clipping runs after gradient accumulation and before Adam. Independent mode appl
 
 ### Reading the live logs
 
-The trainer prints progress in groups that fit the terminal width. Redirected logs keep one line per update. Training logs live next to `latest.pt` for each seed. The S4 CPU configuration disables the optional monitor and uses separate evaluation after fitting.
+The trainer prints progress in groups that fit the terminal width. Redirected logs keep one line per progress report. Training logs live next to `latest.pt` for each seed. The S4 CPU configuration disables the optional monitor and uses separate evaluation after fitting.
 
 | Output | What it measures |
 |---|---|
@@ -106,15 +101,15 @@ The trainer prints progress in groups that fit the terminal width. Redirected lo
 | `monitor.jsonl` at `evaluation.monitor_every` | One independent bank of `evaluation.draws` new histories from the saved, updated model. With the supplied settings this is 1,024 draws. The final multi-bank evaluation remains separate. |
 
 - With `ConditionalSubTB`, `loss` is the combined objective. The log also reports `subtb_loss`, unscaled `conditional_kl` and the number of valid `conditional_pairs` used in the update.
-- With positive `ess_weight`, `ess_loss` is the unscaled second-moment surrogate. The logged `ess_frac` uses the fresh policy draws of that update. Compare frozen proposals with large independent banks for sampling efficiency.
-- `update_seconds` measures the reported training update. With compact traces, `fresh_trace_mib` records the largest fresh trace for that update and `fresh_sparse_batches` counts the fresh microbatches that required sparse rescoring. The console shows this count as `sparse`.
+- With positive `ess_weight`, `ess_loss` includes any adaptive tempering before multiplication by `ess_weight`. The logged `ess_frac` uses the fresh policy draws of that update. Compare frozen proposals with large independent banks for sampling efficiency.
+- `update_seconds` measures the reported training update. With compact traces, `fresh_trace_mib` records the largest fresh trace for that update, `fresh_sparse_batches` counts microbatches that needed any sparse rescoring and `fresh_sparse_paths` counts the affected fresh paths. The console shows the microbatch count as `sparse`.
 - `n` counts the fresh policy draws. `ess_frac` is ESS divided by N. `max_weight` is the largest normalized weight. Both are printed as percentages. `logw_var` is the sample variance of the ordered-path log weights, undefined for one draw. `log_z` is the log of the mean unnormalized importance weight. All weights include the exact link probability.
 - `grad`, `grad_encoder`, `grad_policy` and `grad_flow` are pre-clipping L2 norms for the reported update. `clip_fraction` counts the fraction of the last `clip_updates` updates that exceeded the limit. Independent clipping counts any group and stores each group's rate separately. Global clipping checks the whole model. Probes do not reset this interval.
 - `direct_tmrca_rmse` uses equally weighted histories and `snis_tmrca_rmse` uses normalized importance weights. Both measure the error of the estimated mean pairwise TMRCA over genomic spans, in units of 2Ne. Only the evaluator reads the matching simulated genealogy. Without truth both fields are null.
 
 Training pauses for each scheduled check. The evaluator uses the checkpoint device, automatic rollouts, `evaluation.batch` and a separate random stream derived from `evaluation.master`, seed and step. Each check saves a snapshot and a recovery checkpoint, even between regular saves. Training time in `seconds` excludes evaluation. A failed evaluator reports its error and training continues. You can rescore a snapshot from the project directory with `python -m evaluation.monitor path/to/step001000.pt --draws 1024 --batch 128 --master 561210`. Repeating a step replaces its monitor row.
 
-Setting `training.log_every` to zero also disables live checks. For multiple observed panels, weight statistics are kept separate by observation and the single-panel monitor is skipped. A small bank may miss rare high weights. Use the full evaluation for checkpoint comparisons.
+To disable logging and live checks together, set `training.log_every: 0` and `training.progress_every: null`. For multiple observed panels, weight statistics are kept separate by observation and the single-panel monitor is skipped. A small bank may miss rare high weights. Use the full evaluation for checkpoint comparisons.
 
 ### Weights & Biases
 
@@ -123,13 +118,13 @@ Tracking is optional. To start or resume a fit with live charts, install W&B in 
 ```bash
 python -m pip install 'wandb>=0.27,<1'
 wandb login
-python fit.py --config configs/s6-snp-rolling.yaml --wandb
+python fit.py --wandb
 ```
 
 To attach to a fit already running without `--wandb`, run one follower in another shell. It uploads existing rows, follows new reports and exits when the fit releases its lock. Omit `--follow` for a one-time upload.
 
 ```bash
-python wandb_metrics.py results/runs/s6-snp-quarter-rolling-5k-b128-wide24x64/train/1/rolling --follow
+python wandb_metrics.py results/runs/s6-snp-quarter-adaptive-ess-5k-b128-wide24x64/train/1/adaptive-ess --every 10 --follow
 ```
 
 The project defaults to `ARGFlow`. Set `WANDB_PROJECT` or `WANDB_ENTITY` to change the destination, or `WANDB_MODE=offline` to keep a local W&B run. Online resumes use the same run when the fit directory and original `config.json` are unchanged. Use only one follower per fit. The follower reads local JSONL files in a separate process. It sends scalar metrics and selected settings and leaves the training data, code and checkpoints on disk.
@@ -157,7 +152,11 @@ Tensor rollout supports one observation, up to 16 haplotypes, 64 sites, region l
 
 For long GPU fits, set `training.rollout_backend` to `compiled`. Inference has a separate `evaluation.rollout_backend` setting. Compilation requires a PyTorch installation with working CUDA Inductor and Triton support. The first call can take tens of seconds. Use `auto` for short jobs or when the compiler is unavailable. Evaluation reuses the captured graph across banks for each frozen model, resetting the state and random streams for every bank.
 
-Each batch starts with room for 16 intervals per lineage and the larger of 14 lineages or the sample size plus four. On overflow, an expanded graph continues from the recorded jumps. Only frozen rows retry their exact transition. If this graph also overflows, the sparse environment finishes from the recorded prefixes. The decision cap applies to each complete path.
+Each batch starts with room for 16 intervals per lineage and the larger of 14 lineages or the sample size plus four. On overflow, an expanded graph continues from the recorded jumps. Only frozen rows retry their exact transition. The decision cap applies to each complete path.
+
+Compact CUDA training and replay can grow once more to 32 lineages and 128 intervals if this strictly expands the configured graph without shrinking either dimension. The larger graph is allocated on demand. For trajectory rescoring, visits that fit the configured graph still use it. Larger visits use chunks of at most 512. Physical jumps retain their original order for the loss.
+
+If this last graph overflows and the trace still fits the memory budget, only the affected rows finish from their recorded prefixes in the sparse environment. Their complete scores replace their tensor prefixes before the loss is computed. Conditional pairs use the same sampled positions in both paths. Replacing a sparse continuation with CUDA changes subsequent random draws, so a resumed run can diverge from the old implementation at its first such overflow.
 
 For any supported CUDA panel, set `wide_lineages` and `wide_intervals` under `training` to positive integers. Each dimension stays at least as large as its initial value. Replay uses the same limits, and monitoring and final sampling read them from the checkpoint. Older configurations and checkpoints default to 20 × 40. CPU and sparse rollouts ignore these settings.
 
@@ -167,7 +166,7 @@ For training, the tensor backend saves pre-action states, reconstructs selected 
 
 For `ConditionalSubTB`, the trainer gathers sampled pre-action states from those same traces and scores the alternative event order with the dense policy. Both orders use the same physical breakpoint widths and activation checkpoint threshold. Paths without a tensor trace and swaps whose intermediate state exceeds capacity use the sparse scorer. The `fresh_sparse_batches` metric counts only fresh rollout fallback.
 
-By default the trainer saves padded states. With `training.compact_traces: true`, it discards inactive rows in blocks of up to 128 steps, including during replay. It saves coordinates and descendant masks as signed 16-bit integers when both fit and restores them to 64 bits before scoring. The live state stays 64-bit. Compiled training in this mode also compiles the wider graph on demand.
+When `compact_traces` is omitted the trainer saves padded states. With `training.compact_traces: true`, it discards inactive rows in blocks of up to 128 steps, including during replay. It saves coordinates and descendant masks as signed 16-bit integers when both fit and restores them to 64 bits before scoring. The live state stays 64-bit. Compiled training in this mode also compiles the wider graph on demand.
 
 `training.trace_budget_mib` limits the stored states per trace (default 1,280 MiB), capped at one quarter of device memory for compact traces and 1/48 for padded traces. Exceeding this budget switches to sparse rescoring. Temporary buffers, concatenation, model activations and replay require additional memory.
 
@@ -220,19 +219,19 @@ job=$(python submit_train.py) &&
 sbatch --dependency="afterok:${job%%;*}" evaluate.sbatch
 ```
 
-For a short test, use `sbatch --array=0 train.sbatch --stop 50 --test-dir smoke`.
+The example Slurm script requests a single GPU for two hours. For S6, request an 80 GB GPU and allow enough time for the full fit, or resubmit the same command to resume from the last checkpoint. For a short test, use `sbatch --array=0 train.sbatch --stop 50 --test-dir smoke`.
 
 ## Benchmark evaluation
 
-Use the same run name for both commands. For example, to evaluate a completed run named `s5` on a GPU, run the following from the project directory.
+Use the same run name for both commands. For example, to evaluate a completed run named `s6-repeat` on a GPU, run the following from the project directory.
 
 ```bash
-ARGFLOW_RUN=s5 python -u evaluate_all.py --device cuda && ARGFLOW_RUN=s5 python -u analyze.py
+ARGFLOW_RUN=s6-repeat python -u evaluate_all.py --device cuda && ARGFLOW_RUN=s6-repeat python -u analyze.py
 ```
 
 The scripts use the seeds, variant, paths and evaluation settings in `config.yaml`. They read the observation and training settings from each completed fit's `config.json`. The run name can be any label. All selected fits must agree on the dataset and training settings. For an observation at `data/S5/test.jsonl`, the matching genealogy belongs at `data/S5/truth/test.jsonl`. Both files must contain one record with the same name. The trainer integrates waiting times and inference samples them conditionally.
 
-The generic benchmark uses 8 banks of 1,024 histories per fit with the current S4 settings. The [paired CPU study](experiments/s4_conditional/README.md) uses its own evaluator and two independent sets of eight banks. For GPU evaluation of another profile, select its settings in `config.yaml` first. A different run name alone does not change the configured seeds or variant.
+The default S6 benchmark uses 10 banks of 1,024 histories per fit. The [paired CPU study](experiments/s4_conditional/README.md) uses its own evaluator and two independent sets of eight banks. For GPU evaluation of another profile, select its settings in `config.yaml` first. A different run name alone does not change the configured seeds or variant.
 
 After the configured fits finish, run `sbatch evaluate.sbatch` or use these commands from an interactive GPU allocation.
 
@@ -253,7 +252,7 @@ After sampling and scoring have finished, run just the analysis command to refre
 
 ```bash
 ARGFLOW_RUN=gpu-v2 python -u analyze.py
-ARGFLOW_RUN=s5 python -u analyze.py
+ARGFLOW_RUN=s6-repeat python -u analyze.py
 ```
 
 For each bank, `analyze.py` uses equal weights for direct sampling and normalized importance weights for SNIS. For every haplotype pair and genomic position it forms equal-tailed empirical intervals at 50%, 80%, 90% and 95%. It gives each pair equal weight and weights genomic intervals by their length in base pairs.

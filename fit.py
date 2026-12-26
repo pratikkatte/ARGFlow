@@ -60,10 +60,10 @@ def training_sources(settings, config_digest):
     # Keep the manifest key stable for alternate YAML files and legacy runs.
     if settings.get("objective") == "ConditionalSubTB":
         files.append("gfn/conditional.py")
-    if settings.get("ess_weight"):
+    if settings.get("ess_gamma"):
+        files.extend(("gfn/tempering.py", "gfn/adaptive.py"))
+    elif settings.get("ess_weight"):
         files.append("gfn/ess.py")
-    if settings.get("ess_window"):
-        files.append("gfn/rolling.py")
     if settings.get("snp_bins"):
         files.append("policy/snp.py")
     sources = {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in files}
@@ -151,7 +151,9 @@ def fit(settings, stop, config_digest, evaluation=None, *, wandb=False):
     if wandb:
         # The follower only reads flushed metrics. Keep network calls, W&B
         # imports and checkpoint evaluation outside the training process.
-        command = [sys.executable, "-B", "-u", "wandb_metrics.py", str(root), "--follow"]
+        # The immutable config.json may predate a change to the reporting interval.
+        command = [sys.executable, "-B", "-u", "wandb_metrics.py", str(root), "--follow",
+                   "--every", str(settings.get("progress_every") or 1), "--stop", str(stop)]
         try:
             tracker = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL)
         except OSError as exc:

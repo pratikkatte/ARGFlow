@@ -21,7 +21,6 @@ import argparse
 import csv
 import time
 from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
 from statistics import mean
 
 import torch
@@ -29,15 +28,14 @@ from torch.nn.functional import pad
 
 from environment import Observation
 from experiments.s4_conditional.reference_eval import SEEDS, write
-from experiments.s4_ess5k.evaluate import RUN, STEP
+from experiments.s4_ess5k.evaluate import ARMS, REPORTS, RUN, STEP, adaptive_gamma
+from gfn.adaptive import adaptive_loss
 from gfn.ess import ess_loss
 from gfn.objectives import objective, subtb
 from likelihood.history import Episode
 from training import network, read_checkpoint
 from training.paths import rescore
 
-HERE = Path(__file__).resolve().parent
-ARMS = ('subtb', 'conditional', 'ess', 'prefix', 'rolling')
 TAILS = ('lowest', 'middle', 'highest')
 
 
@@ -59,11 +57,19 @@ def load_bank(seed, arm):
     width = max(p.size for p in paths)
     tensors = [torch.cat([pad(x, (0, width-x.shape[1])) for x in rows])
                for rows in zip(*blocks, strict=True)]
-    return cfg, [p for p in model.parameters() if p.requires_grad], tensors
+    return cfg, [p for p in model.parameters() if p.requires_grad], tensors, paths
+
+
+def adaptive_batches(q, k, mask, paths, gamma, fresh=6):
+    """Fit a separate inverse temperature for each complete fresh microbatch."""
+    assert len(paths) == len(q) and len(q) % fresh == 0
+    batches = [slice(i, i+fresh) for i in range(0, len(q), fresh)]
+    return torch.stack([adaptive_loss(q[s], k[s], mask[s], paths[s], gamma)[0]
+                        for s in batches]).mean()
 
 
 def measure(seed, arm):
-    cfg, params, (q, k, v, mask) = load_bank(seed, arm)
+    cfg, params, (q, k, v, mask), paths = load_bank(seed, arm)
     n = len(q)
     logw = (k - q.detach()).masked_fill(~mask, 0.).sum(1)
     pi, pi2 = logw.softmax(0), (2 * logw).softmax(0)
@@ -80,6 +86,7 @@ def measure(seed, arm):
     mini_pi2 = pad(mini_pi2.flatten() / len(mini_pi2), (start, 0))
     terms = dict(subtb=losses.mean(), ess256=ess_loss(q, k, v, mask, whole, n),
                  ess6=ess_loss(q[start:], k[start:], v[start:], mask[start:], batches, n-start),
+                 adaptive=adaptive_batches(q[start:], k[start:], mask[start:], paths[start:], adaptive_gamma()),
                  prefix6=ess_loss(q[start:], k[start:], v[start:], mask[start:], batches, n-start, .5))
     rows = []
     for name, ix in zip(TAILS, tails, strict=True):
@@ -140,7 +147,8 @@ def run(function, stem):
     if not set(arms) <= set(ARMS):
         parser.error('Unknown arm')
     tasks = [(function, seed, arm) for seed in args.seeds for arm in arms]
-    table = HERE / f'{stem}.csv'
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    table = REPORTS / f'{stem}.csv'
     fits = {}
     if args.append and table.exists():
         with table.open() as fp:
@@ -162,7 +170,7 @@ def run(function, stem):
             averages.append(dict(variant=arm, tail=tail, fits=len(group),
                                  **{k: mean(float(r[k]) for r in group) for k in list(rows[0])[3:]}))
     write(table, rows)
-    write(HERE / f'{stem}_mean.csv', averages)
+    write(REPORTS / f'{stem}_mean.csv', averages)
 
 
 if __name__ == '__main__':

@@ -1,8 +1,27 @@
 # Can an ESS penalty improve S4 posterior sampling?
 
-## Results
+## Current adaptive ESS comparison
 
-**Use SubTB for the highest observed ESS on S4.** The rolling loss gave the highest-weight histories considerably more influence and gave the best average full-history KL, first-event accuracy and direct TMRCA accuracy. Extreme importance weights still dominated some runs. No added penalty demonstrated a reliable ESS gain.
+The [adaptive ESS profile](../../configs/s4-adaptive-ess-5k.yaml) adds a penalty on fresh policy draws to ConditionalSubTB. In each group of six fresh draws, the trainer uses the largest inverse temperature β in [0, 1] for which the weights proportional to w^(2β) have ESS at least 1.5. This is a 25% floor. Evaluation always uses the raw weights.
+
+Run the following from the project root. The evaluation uses the cached reference under `results/runs/s4-pairs-2k-b8/` or the sibling archive in `../argflow_e5_4/`. The complete analysis needs SciPy and Matplotlib.
+
+```bash
+# Train only the adaptive variant.
+python fit.py --config configs/s4-adaptive-ess-5k.yaml --all-seeds
+
+# Train or resume all five variants, evaluate them, and plot their results.
+bash experiments/s4_ess5k/reproduce.sh
+python -m experiments.s4_ess5k.figure
+```
+
+The scripts save tables and figures under `results/runs/s4-ess-5k-b8/adaptive-ess-reports/`. To recompute pooled results from existing evaluation banks, run `python -m experiments.s4_ess5k.summarize subtb conditional ess prefix adaptive-ess`. The clipping diagnostic separates the lowest decile of β, where tempering was strongest.
+
+## Archived results
+
+The tables, figures, and findings below describe the earlier study in commit `b783a9a`. Its fifth variant used rolling rescaling. Those measurements predate adaptive ESS. The checked-in CSV and PNG files preserve that study.
+
+**SubTB had the highest observed ESS in that S4 study.** The rolling loss gave the highest-weight histories considerably more influence and gave the best average full-history KL, first-event accuracy and direct TMRCA accuracy. Extreme importance weights still dominated some runs. No added penalty demonstrated a reliable ESS gain.
 
 Means below use five matched seeds per setting, 32,768 fresh draws per seed, and the same approximate posterior reference. All three additions build on ConditionalSubTB. KL values are in nats. TMRCA errors are RMSE in units of 2Ne generations.
 
@@ -30,7 +49,7 @@ Actual combined policy gradients exceeded the clipping threshold in 42.6% of Sub
 
 ![Influence of the top and bottom one percent on losses and preclip gradients](s4_tail.png)
 
-## Study design
+## Archived study design
 
 Each of the five methods was trained from scratch for 5,000 updates with batch size 8 on CPU. Each seed (17, 27, 37, 47, 57) shares its initial parameters across methods. All methods use a 32-wide shared encoder with two layers, λ = 0.99, the same physical jump model, uniform breakpoint bins, unit split scale, high-weight replay, independent clipping at 10 and cosine decay over 5,000 updates. The first draws fill a 256-history replay buffer. Later microbatches contain six fresh policy draws and two replayed histories. All training uses the same observed S4 panel. Neither archive probabilities nor simulated genealogies enter training. Only the step 5,000 snapshots determine the comparison.
 
@@ -40,7 +59,7 @@ Each of the five methods was trained from scratch for 5,000 updates with batch s
 | [Conditional](../../configs/s4-conditional-5k.yaml) | SubTB + 10 × pair KL | 0 | 0 |
 | [Full paths](../../configs/s4-ess-5k.yaml) | SubTB + 10 × pair KL | 1 | 0 |
 | [Full paths and prefixes](../../configs/s4-prefix-5k.yaml) | SubTB + 10 × pair KL | 0.5 | 0.5 |
-| [Rolling scale](../../configs/s4-rolling-5k.yaml) | SubTB + 10 × pair KL | 1 × rolling scale | 0 |
+| Rolling scale | SubTB + 10 × pair KL | 1 × rolling scale | 0 |
 
 The [original conditional term](../s4_conditional/README.md) compares two adjacent events only when both orders lead to equivalent remaining ancestral states. Each new arm retains this term. Comparing each new arm with Conditional isolates the effect of the additional penalty. Comparing with standard SubTB measures the combined effect. Comparing a model here with one from the earlier study also changes the learning-rate schedule.
 
@@ -65,7 +84,7 @@ A 100-fold overestimate and a 100-fold underestimate have equal squared log erro
 
 With six draws, a random batch contains a history in the top one percent with probability 1 − 0.99⁶, about 5.85%. A within-batch softmax gives the entire batch a unit positive mass, irrespective of how large its weights are. Its gradient includes a uniform centering term. Consequently the squared-weight ratio alone cannot predict the relative gradient magnitudes.
 
-The [rolling variant](../../gfn/rolling.py) was added after this issue arose in the first comparison. It multiplies the complete-path penalty by the ratio of the mean squared weight in the fresh batch to the mean squared weight in the fresh batch plus the last 256 FIFO draws. This scale is detached. With six fresh draws it lies between zero and 262/6. The denominator uses recorded weights under the policy at collection, so it becomes stale as training progresses. Only histories for the same observation enter. Prioritized replay selections themselves do not set the scale. This preserves batch size eight and requires no new rollouts. It approximates how important each batch would be under a larger normalization window. It does not compute a 262-path gradient.
+The rolling variant was added after this issue arose in the first comparison. It multiplies the complete-path penalty by the ratio of the mean squared weight in the fresh batch to the mean squared weight in the fresh batch plus the last 256 FIFO draws. This scale is detached. With six fresh draws it lies between zero and 262/6. The denominator uses recorded weights under the policy at collection, so it becomes stale as training progresses. Only histories for the same observation enter. Prioritized replay selections themselves do not set the scale. This preserves batch size eight and requires no new rollouts. It approximates how important each batch would be under a larger normalization window. It does not compute a 262-path gradient.
 
 ### Gradient and tail diagnostics
 
@@ -83,18 +102,4 @@ The [rolling variant](../../gfn/rolling.py) was added after this issue arose in 
 - [learning.csv](learning.csv) follows the same training runs at 1,000-step intervals on 512 common stratified reference draws. Its KL estimates can differ from the larger final evaluation. [sensitivity.csv](sensitivity.csv) gives the largest contribution to the sum of squared weights and the effect of excluding each evaluation stream in turn.
 - [comparison.csv](comparison.csv) and [vs_conditional.csv](vs_conditional.csv) report descriptive paired 95% Student intervals across five seeds. [per_seed.csv](per_seed.csv), [banks.csv](banks.csv) and [first_events.csv](first_events.csv) preserve individual results. The intervals omit uncertainty in the common reference and variation across observations. Multiple variants are compared on a single simulated panel. Runtime depends on concurrent CPU load.
 
-## Reproduction
-
-All 17 focused tests passed, including the gradient of a directly enumerated proposal, rolling scaling, masking, replay exclusion and deterministic resume. The full suite had 145 passes, 29 skips and one existing failure in `test_sample.py::test_archived_bank_prefix`. The archived sampler reports small differences in floating-point log proposal probabilities and importance weights. This mismatch also occurs with the original sampler on S4.
-
-Run these commands from the project root. Existing fits resume from their latest saved state. The evaluation needs either the cached reference under `results/runs/s4-pairs-2k-b8/` or the sibling archive in `../argflow_e5_4/`. The full study and optional plot use the project Python environment with SciPy and Matplotlib.
-
-```bash
-python -m pytest -q test_ess_loss.py test_conditional.py
-bash experiments/s4_ess5k/reproduce.sh
-python -m experiments.s4_ess5k.figure
-```
-
 The [held-out pair check](heldout_pairs.csv) uses all 18,460 legal swap occurrences in a fixed stratified 1,024-history reference sample.
-
-The study stores checkpoints, training logs, raw weights and TMRCA means under `results/runs/s4-ess-5k-b8/`. To train only the rolling variant use `python fit.py --config configs/s4-rolling-5k.yaml --all-seeds`. To recompute pooled results from existing banks use `python -m experiments.s4_ess5k.summarize subtb conditional ess prefix rolling`.

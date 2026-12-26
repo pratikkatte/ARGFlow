@@ -75,6 +75,16 @@ def test_history_named_monitor_without_evaluation(tmp_path):
     assert run.logged == [{"train/step": 5, "train/loss": 1.0}]
 
 
+def test_reporting_interval_keeps_evaluation_and_final_step(tmp_path):
+    history = tmp_path / "train.jsonl"
+    history.write_text("".join(json.dumps({"step": i}) + "\n" for i in range(1, 26)))
+    (tmp_path / "monitor.jsonl").write_text('{"step": 17}\n')
+    run = Recorder()
+    for _ in range(2):  # Resume from the uploaded summary without duplicate steps.
+        wandb_metrics.stream(run, tmp_path, history.name, follow=False, every=10, final=25)
+    assert run.logged == [{"train/step": 10}, {"train/step": 20}, {"train/step": 25}, {"eval/step": 17}]
+
+
 def test_fit_wandb_opt_in_and_resume(tmp_path):
     # Stub only the SDK. The real follower runs in a child process.
     (tmp_path / "wandb.py").write_text("""
@@ -97,8 +107,9 @@ def init(**kwargs):
     emit(kwargs)
     return Run()
 """)
-    cfg = yaml.safe_load((ROOT / "configs/s4-rolling-5k.yaml").read_text())
-    cfg["training"].update(steps=2, width=8, depth=1, log_every=1)
+    cfg = yaml.safe_load((ROOT / "configs/s4-adaptive-ess-5k.yaml").read_text())
+    cfg["training"].update(steps=3, width=8, depth=1, batch=8, replay=2, ess_gamma=.5,
+                           log_every=1, progress_every=2)
     path = tmp_path / "train.yaml"
     path.write_text(yaml.safe_dump(cfg))
     output = tmp_path / "events.jsonl"
@@ -119,6 +130,7 @@ def init(**kwargs):
     assert "data" not in init["config"] and "out" not in init["config"]
     assert init["settings"]["x_disable_stats"] and init["settings"]["disable_code"]
     assert not init["settings"]["x_save_requirements"]
-    assert (first["train/step"], second["train/step"]) == (1, 2)
-    assert "train/conditional_kl" in second and "train/ess_scale" in second
+    assert (first["train/step"], second["train/step"]) == (2, 3)
+    assert {"train/conditional_kl", "train/ess_loss", "train/ess_beta", "train/ess_tempered"} <= second.keys()
+    assert second["train/ess_tempered"] >= .5 * second["train/fresh"]
     assert done == {"finished": True}

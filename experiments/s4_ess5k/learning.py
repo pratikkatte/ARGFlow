@@ -2,17 +2,14 @@
 import argparse
 import json
 import time
-from pathlib import Path
 
 import numpy as np
 import torch
 
 from environment import read_data
 from experiments.s4_conditional import reference_eval as ref
-from experiments.s4_ess5k.evaluate import RUN
+from experiments.s4_ess5k.evaluate import ARMS, REPORTS, RUN
 
-HERE = Path(__file__).resolve().parent
-ARMS = ('subtb','conditional','ess','prefix','rolling')
 STEPS = (0, 1000, 2000, 3000, 4000, 5000)
 DRAWS = 512
 
@@ -52,4 +49,5 @@ if __name__ == '__main__':
     torch.set_num_threads(1)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wait", action="store_true", help="wait up to 15 minutes per snapshot")
-    ref.write(HERE/'learning.csv', learning_curve(parser.parse_args().wait))
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    ref.write(REPORTS/'learning.csv', learning_curve(parser.parse_args().wait))

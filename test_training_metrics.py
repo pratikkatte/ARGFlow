@@ -67,7 +67,7 @@ def settings(tmp_path):
     data = tmp_path / "panel.jsonl"
     panel = Observation("tiny", 10, 10000., 1e-8, 0., (1,), ((1,), (0,), (0,)))
     data.write_text(json.dumps(panel.to_dict()) + "\n")
-    cfg = load_config()
+    cfg = load_config(Path(__file__).parent / "configs/s4-conditional-5k.yaml")
     cfg.update(observation=str(data), seeds=[83])
     cfg["training"].update(
         steps=8, decay_steps=8, width=8, depth=1, objective="SubTB", tb_weight=0.,

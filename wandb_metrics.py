@@ -41,7 +41,7 @@ def metrics(row, prefix):
     return values
 
 
-def stream(run, root, history, follow):
+def stream(run, root, history, follow, *, every=1, final=None):
     """Track the two histories independently, even when eval arrives late."""
     sources = {"train": root / history}
     if history != "monitor.jsonl":
@@ -79,6 +79,8 @@ def stream(run, root, history, follow):
                     row = json.loads(line)
                     if prefix == "train":
                         train_offset += len(line)
+                        if row["step"] % every and row["step"] != final:
+                            continue
                     if row["step"] > last[prefix]:
                         run.log(metrics(row, prefix))
                         last[prefix] = row["step"]
@@ -92,6 +94,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fit", type=Path, help="Fit directory containing config.json")
     parser.add_argument("--follow", action="store_true", help="Follow updates while fit.py holds its lock")
+    parser.add_argument("--every", type=int, help="Upload training steps divisible by this interval")
+    parser.add_argument("--stop", type=int, help="Also upload this fit's final or paused update")
     parser.add_argument("--project", default=os.environ.get("WANDB_PROJECT", "ARGFlow"))
     parser.add_argument("--entity", default=os.environ.get("WANDB_ENTITY"))
     args = parser.parse_args()
@@ -103,6 +107,9 @@ def main():
     if not config.is_file():
         parser.error(f"No training configuration at {config}")
     cfg = json.loads(config.read_text())
+    every = args.every if args.every is not None else cfg.get("progress_every") or 1
+    if every < 1:
+        parser.error("--every must be positive")
     history = cfg["files"]["history"]
     if Path(history).name != history:
         parser.error("Expected a history filename within the fit directory")
@@ -131,7 +138,7 @@ def main():
     with wandb.init(project=args.project, entity=args.entity, name=name, id=run_id,
                     resume=None if offline else "allow", config=params, settings=settings) as run:
         print(f"W&B metrics for {name} at {run.dir if offline else run.url}", flush=True)
-        stream(run, root, history, args.follow)
+        stream(run, root, history, args.follow, every=every, final=args.stop or cfg["steps"])
 
 
 if __name__ == "__main__":

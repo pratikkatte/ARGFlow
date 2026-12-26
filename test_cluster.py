@@ -11,7 +11,8 @@ import torch
 import yaml
 
 import sample
-from configuration import CONFIG, load_config, prefer_conda_packages, training_settings
+from configuration import (CONFIG, load_config, normalize_checkpoint, parse_config,
+                           prefer_conda_packages, training_settings)
 from evaluation.run import evaluation_plan, validate_inputs
 from training.engine import configure
 
@@ -50,8 +51,39 @@ def test_configured_settings():
     assert training_settings(seed)["device"] == config["training"]["device"]
 
 
-def recovery_path(base):
-    settings = training_settings(sample.SEEDS[0], train_dir=base)
+def test_adaptive_default_matches_s6():
+    cfg = load_config()
+    profile = load_config(CONFIG.parent / "configs/s6-snp-adaptive-ess.yaml")
+    assert cfg["seeds"] == [1]
+    assert training_settings(1, config=cfg) == training_settings(1, config=profile)
+    assert cfg["evaluation"] == profile["evaluation"]
+    tr = cfg["training"]
+    assert (tr["objective"], tr["ess_weight"], tr["ess_gamma"]) == ("ConditionalSubTB", 1., .1)
+    assert (tr["snp_bins"], tr["split_scale"], tr["replay_mode"]) == (True, .25, "high_weight")
+    assert (tr["log_every"], tr["progress_every"]) == (1, 10)
+
+
+def test_retired_settings_only_accepted_when_disabled_in_old_checkpoints():
+    tr = training_settings(1)
+    old = dict(tr, ess_window=0, replay_gamma=0.)
+    del old["progress_every"]
+    assert normalize_checkpoint(old) == dict(tr, progress_every=None)
+    for key, value in (("ess_window", 4096), ("replay_gamma", .1)):
+        with pytest.raises(ValueError, match=key):
+            normalize_checkpoint({**old, key: value})
+        with pytest.raises(ValueError, match=key):
+            configure({**tr, key: value})
+        cfg = yaml.safe_load(CONFIG.read_text())
+        cfg["training"][key] = value
+        with pytest.raises(ValueError, match=key):
+            parse_config(yaml.safe_dump(cfg))
+    with pytest.raises(ValueError, match="replay_mode"):
+        configure(dict(tr, replay_mode="adaptive"))
+
+
+def recovery_path(base, config_path):
+    cfg = load_config(config_path)
+    settings = training_settings(cfg["seeds"][0], train_dir=base, config=cfg)
     return Path(settings["out"]) / settings["files"]["latest"]
 
 
@@ -165,6 +197,7 @@ def test_cpu_resume_and_replay(tmp_path):
     cfg["observation"] = "data/S4/test.jsonl"
     cfg["training"].update(wide_lineages=22, wide_intervals=48,
                            batch=8, accum=1, capacity=256, replay=2, explore=0,
+                           rollout_backend="sparse", log_every=25, progress_every=None, ess_gamma=.25,
                            replay_mode="high_weight", steps=5000, decay_steps=None)
     path = tmp_path / "replay.yaml"
     path.write_text(yaml.safe_dump(cfg))
@@ -172,7 +205,7 @@ def test_cpu_resume_and_replay(tmp_path):
            '--config', str(path), '--test-dir', str(tmp_path), '--stop']
     for step in (32, 33):
         subprocess.run(cmd + [str(step)], cwd=sample.ROOT, check=True)
-    saved = sample.read_checkpoint(recovery_path(tmp_path))
+    saved = sample.read_checkpoint(recovery_path(tmp_path, path))
     rows = saved['history']
     assert saved['step'] == 33
     assert [row['step'] for row in rows] == [25, 32, 33]
@@ -186,10 +219,12 @@ def test_cpu_resume_and_replay(tmp_path):
 
 
 def test_cuda_launch(tmp_path):
-    cmd = [sys.executable, '-B', 'fit.py', '--seed-index', '0', '--device', 'cuda',
+    # Exercise CLI recovery even on cards too small for the full S6 profile.
+    path = CONFIG.parent / 'configs/s4-adaptive-ess-5k.yaml'
+    cmd = [sys.executable, '-B', 'fit.py', '--config', str(path), '--seed-index', '0', '--device', 'cuda',
            '--test-dir', str(tmp_path), '--stop']
     run = subprocess.run(cmd + ['1'], cwd=sample.ROOT, capture_output=True, text=True)
-    ck = recovery_path(tmp_path)
+    ck = recovery_path(tmp_path, path)
     if not torch.cuda.is_available():
         assert run.returncode and 'CUDA requested but unavailable' in run.stderr
         assert not ck.exists()

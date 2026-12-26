@@ -154,10 +154,10 @@ def test_cuda_training_reuses_fresh_and_replay_traces(tmp_path, monkeypatch):
     from training.engine import train
 
     root = Path(__file__).resolve().parent
-    cfg = load_config(root / "configs/s4-rolling-5k.yaml")
+    cfg = load_config(root / "configs/s4-adaptive-ess-5k.yaml")
     settings = training_settings(17, device="cuda", config=cfg, out=tmp_path/"fit")
     settings.update(data=str(root/settings["data"]), rollout_backend="tensor", compact_traces=True,
-                    snp_bins=True, steps=2, width=8, depth=1, capacity=8, ess_window=8,
+                    snp_bins=True, steps=2, width=8, depth=1, batch=8, replay=2, capacity=8, ess_gamma=.5,
                     replay_top_fraction=.5, log_every=1)
     traced = []
     original = conditional.conditional_loss
@@ -177,4 +177,6 @@ def test_cuda_training_reuses_fresh_and_replay_traces(tmp_path, monkeypatch):
     assert history[-1]["replayed"] == 2
     for row in history:
         assert row["conditional_pairs"] > 0
+        assert 0 < row["ess_beta"] <= 1
+        assert row["ess_tempered"] >= .5 * row["fresh"]
         assert row["loss"] == pytest.approx(row["subtb_loss"] + 10*row["conditional_kl"] + row["ess_loss"])

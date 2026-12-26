@@ -7,7 +7,8 @@ import pytest
 import torch
 
 from configuration import configure, load_config, normalize_checkpoint, wide_shape
-from environment import Observation, read_data
+from environment import Action, Observation, read_data
+from gfn.conditional import conditional_loss
 from gfn.objectives import objective
 from policy import Policy
 from training.paths import RolloutScores, rescore
@@ -194,3 +195,61 @@ def test_compaction_across_blocks_with_partial_batch(model, monkeypatch):
     dropped = RolloutScores("cpu", limit=0)
     assert runner.draw(2, np.random.default_rng(23), 136, dropped) == paths
     assert dropped.trace is None and runner.replay_trace(paths) is None
+
+
+def test_isolate_outlier_after_two_expansions(model, monkeypatch):
+    # One possible breakpoint. Row 0 finishes early. Rows 1 and 2 each
+    # split twice, freezing mid-window on both the K=3 and K=4 graphs.
+    obs = Observation("mixed", 2, 1., 0., .01, (), ((),) * 3)
+    runner = TensorRollout(model, obs, 4, K=3, S=1, compact_traces=True, grow=True,
+                           wide_shape=(4, 2), overflow_shape=(5, 3))
+    wide = runner._wider_runner()
+    large = wide._wider_runner()
+
+    def force(graph, middle):
+        advance = graph._advance
+        columns = iter(middle)
+
+        def choose():
+            graph.noise.zero_()
+            graph.noise[0, 0] = -1000.
+            graph.noise[1, next(columns, 0)] = -1000.
+            graph.noise[2, graph.P] = -1000.
+            return advance()
+
+        monkeypatch.setattr(graph, "_advance", choose)
+
+    force(runner, [runner.P])
+    force(wide, [wide.P])
+    # Row 2 exceeds K=5. Row 1 must still run beyond this polling window
+    # by joining and splitting the last two pieces five times.
+    force(large, [large.P-1, large.P+3] * 5)
+    scores = RolloutScores("cpu", limit=0)
+    fresh = runner.draw(3, np.random.default_rng(11), 64, scores)
+    assert scores.trace.runner is large
+    assert scores.trace.sparse_rows == (2,)
+    assert fresh[0].size == 2 and fresh[1].size > large.window + 2
+    for i in (1, 2):
+        assert fresh[i].actions[:i+1] == (Action("R", 0, 1),) * (i+1)
+
+    # Reverse the replay order to exercise independent row numbers in both traces.
+    batch = fresh + [replace(p, log_behavior=-12345.) for p in reversed(fresh)]
+
+    def evaluate(trace):
+        traces = []
+        if trace is None:
+            q, k, v, mask, *_ = rescore(model, batch, chunk=7)
+        else:
+            q, k, v, mask, *_ = trace.rescore(batch, chunk=7, traces=traces)
+            assert [t.sparse_rows for t in traces] == [(2,), (0,)]
+        kl, count = conditional_loss(model, batch, q, k, pairs=64, chunk=7,
+                                     rng=np.random.default_rng(17), traces=traces)
+        loss = objective(q, k, v, mask, "SubTB", .99) + 10 * kl
+        grads = torch.autograd.grad(loss, tuple(model.parameters()))
+        return count, (q, k, v, mask, kl, *grads)
+
+    matches, mixed = evaluate(scores.trace)
+    expected, sparse = evaluate(None)
+    assert matches == expected > 0
+    for actual, reference in zip(mixed, sparse, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=3.e-5, atol=2.e-5)
