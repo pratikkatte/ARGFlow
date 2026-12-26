@@ -46,7 +46,10 @@ def rolling_loss(q, k, v, mask, paths, buffer, window):
         lw = [paths[i].log_reward - paths[i].log_behavior for i in indices]
         scale = window_scale(lw, previous[obs])
         groups = torch.zeros(n, dtype=torch.long, device=q.device)
-        loss = ess_loss(q[indices], k[indices], v[indices], mask[indices], groups, n)
+        # The single-observation fit has a contiguous fresh prefix. Slicing
+        # avoids materializing four index-selected tensors on the device.
+        rows = slice(indices[0], indices[0] + n) if indices[-1] - indices[0] == n - 1 else indices
+        loss = ess_loss(q[rows], k[rows], v[rows], mask[rows], groups, n)
         total = total + n * scale * loss
         scale_sum += n * scale
         count += n

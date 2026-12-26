@@ -119,7 +119,7 @@ class Policy(nn.Module):
             value = value * initial
         return value
 
-    def _heads(self, p):
+    def _heads(self, p, *, need_value=True):
         summary, x = self.encoder(p)
         state, kind, left, right = p.candidate.unbind(1)
         a, b = x[left], x[right]
@@ -129,6 +129,8 @@ class Policy(nn.Module):
         event = self.event(summary)
         choice = self.choices(features).gather(1, kind[:, None]).squeeze(1)
         bins = self.breakpoint(features)
+        if not need_value:
+            return event, choice, bins, None
         flow = self.flow_encoder(p)[0] if self.flow_encoder is not None else summary
         pools = ()
         if self.flow_mode == 'action_pool':

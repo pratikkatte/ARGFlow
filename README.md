@@ -15,6 +15,10 @@ python fit.py --config configs/s4-rolling-5k.yaml
 
 The five fits use separate variant directories. See the [5,000-step ESS comparison](experiments/s4_ess5k/README.md) and the [earlier 2,000-step study](experiments/s4_conditional/README.md) for results and evaluation commands. For the previous S6 GPU default, run `python fit.py --config configs/s6-50k.yaml`. The [S5](configs/s5-5k.yaml) and [SNP-informed S6](configs/s6-snp.yaml) configurations retain their original objectives.
 
+## S6 pretraining on CUDA
+
+Run `bash experiments/s6_pretrain/run_cuda.sh results/s6-smoke --smoke` on an allocated GPU to check numerical agreement, generation, training, replay and recovery. Use `bash experiments/s6_pretrain/run_cuda.sh results/s6-full` for the full run. See the [S6 pretraining guide](experiments/s6_pretrain/README.md) for standalone server-side generation, GPU memory settings and a paired comparison with training from scratch.
+
 ## SNP-informed S6 GPU training
 
 The [S6 profile](configs/s6-snp.yaml) runs 5,000 updates on CUDA using compiled rollouts, 128 paths per update, SNP guidance with `snp_mix: 0.5` and `split_scale: 0.25`. Seed 1 writes to `results/runs/s6-snp-quarter-5k-b128-wide24x64/train/1/default/`. A matching checkpoint in that directory resumes automatically. Only one process can train a given seed and variant at a time.

@@ -405,6 +405,7 @@ class TensorTrace:
     """Rebuild selected probabilities in batches of visited pre-action states."""
     def __init__(self, runner, paths, states, records, valid):
         self.runner, self.paths = runner, tuple(paths)
+        self.replay = None
         visits = valid.flatten().nonzero().flatten()
         self.actions = records.flatten(0, 1).index_select(0, visits)[:, :3].long()
         self.fields = states.fields(len(paths), visits)
@@ -414,11 +415,11 @@ class TensorTrace:
         positions = (valid.cumsum(0)-1)*len(paths) + torch.arange(len(paths), device=valid.device)
         self.indices = positions.flatten().index_select(0, visits)
 
-    def _score(self, actions, *fields):
+    def _score(self, actions, *fields, need_value=True):
         r = self.runner
         state = BatchedState(*(x.long() for x in fields[:3]), *fields[3:], r.obs)
         f = r.builder(state)
-        lp, v = r.policy(f)
+        lp, v = r.policy(f, need_value=need_value)
         kind, i, j = actions.unbind(1)
         K = r.policy.K
         # Reconstruct the menu column from the physical jump, independently
@@ -442,6 +443,24 @@ class TensorTrace:
         k = r.rates[kind] - f.rate.log()
         return q, k, v
 
+    def score_chunk(self, actions, *fields, need_value=True):
+        """Use the same memory threshold for ordinary and counterfactual scores."""
+        r = self.runner
+        if r.device.type == 'cuda' and torch.cuda.memory_allocated(r.device) > r.activation_limit:
+            from torch.utils.checkpoint import checkpoint
+            return checkpoint(self._score, actions, *fields, need_value=need_value, use_reentrant=False)
+        return self._score(actions, *fields, need_value=need_value)
+
+    def adjacent(self, rows, times):
+        """Gather pre-action snapshots and successive jumps without assuming dense time."""
+        inverse = self.indices.new_empty(self.valid.numel())
+        inverse.scatter_(0, self.indices, torch.arange(len(self.indices), device=inverse.device))
+        offsets = times * len(self.paths) + rows
+        positions = inverse[offsets]
+        fields = [x.index_select(0, positions) for x in self.fields]
+        state = BatchedState(*(x.long() for x in fields[:3]), *fields[3:], self.runner.obs)
+        return state, self.actions[positions], self.actions[inverse[offsets + len(self.paths)]]
+
     def rescore(self, batch, chunk):
         from .paths import rescore
         r = self.runner
@@ -450,12 +469,7 @@ class TensorTrace:
         pieces = []
         for start in range(0, len(self.actions), chunk):
             sl = slice(start, start+chunk)
-            args = (self.actions[sl], *(x[sl] for x in self.fields))
-            if r.device.type == 'cuda' and torch.cuda.memory_allocated(r.device) > r.activation_limit:
-                from torch.utils.checkpoint import checkpoint
-                pieces.append(checkpoint(self._score, *args, use_reentrant=False))
-            else:
-                pieces.append(self._score(*args))
+            pieces.append(self.score_chunk(self.actions[sl], *(x[sl] for x in self.fields)))
         def restore(xs):
             values = torch.cat(xs)
             return values.new_zeros(self.valid.numel()).scatter(0, self.indices, values).view_as(self.valid).T
@@ -467,8 +481,9 @@ class TensorTrace:
         tail = batch[len(self.paths):]
         labels = {r.obs: 0}
         groups = torch.tensor([labels.setdefault(p.obs, len(labels)) for p in batch], device=r.device)
+        self.replay = r.replay_trace(tail) if tail else None
         if tail:
-            replay = r.replay_trace(tail)
+            replay = self.replay
             if replay is None:
                 tq, tk, tv, tm, _, _ = rescore(r.model, tail, chunk=chunk)
             else:

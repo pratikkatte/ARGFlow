@@ -292,6 +292,10 @@ def training_identity(settings):
 # Earlier launchers and the original fixed-settings engine are compatible
 # after comparing the effective settings and validating the remaining sources.
 COMPATIBLE_SOURCES = {
+    "policy/__init__.py": {"c05d0d922943de78058220f8190d070c2f7bafb4e98bc5434edf73b7579e5201"},
+    "gfn/conditional.py": {"3a681f4bdf109583ae3f941ca327fea09ffd508586762a33dc95b3a2dd7af7dd"},
+    "gfn/rolling.py": {"23803b2a8d0c6a99df44ae4718881f4b753be3b25f152a0367937fa1909a0fbf"},
+    "training/tensor_rollout.py": {"c71bef607d7c56f302f08827e467579d630f1d420dece4fe39a0713e6b8fae61"},
     "fit.py": {
         "ed8377a471ea114d7b7945fb588ebf0c62a16ceb958c6a90c818d4da1e93566f",
         "20ef21cdad20141c1957ac5d245be284061f72521234d43062ad778c0be73112",
@@ -304,6 +308,8 @@ COMPATIBLE_SOURCES = {
         "977f887c6cd314ce6783c967e7c8cb2afd9eaef8fdee943c003b2cdb9bc00e81",
     },
     "configuration.py": {
+        "accd23461ebcc395a9267a8ced82271082a5cff7b5eecd7eb1e7de655e95e904",
+        "e1a61af4ff700260c61c95729119969082c276bacf65c108da4df1b1ec580f56",
         "7eb2bc1742954b3e0ae63847c27851002dd906d0791aeaa3ec7f955b48b7ba93",
         "358bb23bd8f8b7a7ce5d8f4f01fc32bd322d60a1ea000c517d5e63ea04898eb4",
         "a0c3fbdba5de47d8cc7888ce55a58b32d86bf69f25f7145933745df0fb5a1bb7",
@@ -317,6 +323,8 @@ COMPATIBLE_SOURCES = {
         "014b2266553f8afa09aec5b1afa9060aa9af9e307dcf98faf2e88cea4fe3f661",
     },
     "training/engine.py": {
+        "acd800c4974b123146f11162f4414c5ce6e105099904c7156518ae92767f6345",
+        "e49894db6568a8d5d17437fb0835af702b084e8af800374911fbcf0f4b6476c2",
         "d6a894f74c902908a130c38e0a47abb29ca9498a9a10bfb94e97fbc0d673a4d8",
         "182b5fe79d9f0b600090b7c09eea7772f5ed4cb1413fd6de5cdf63703b1a6545",
         "a8c3f13a302fac2750469506cbae3c9643db07e7420cc817082f098eb3ebec30",

@@ -1,4 +1,6 @@
 """Conditional CwR training. No graph, evidence, truth or oracle in ordinary runs."""
+import hashlib
+import io
 import json
 import math
 import time
@@ -96,7 +98,32 @@ def atomic_save(obj,path):
     tmp.replace(path)
 
 
-def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
+def _initialize_policy(model, cfg, path):
+    """Transfer only the encoder and action heads, before creating the rollout runner."""
+    raw = Path(path).read_bytes()
+    source = torch.load(io.BytesIO(raw), map_location='cpu', weights_only=True)
+    if not isinstance(source, dict) or source.get('kind') != 's6_policy_pretrain':
+        raise ValueError('Expected an s6_policy_pretrain checkpoint')
+    # Breakpoint bins have the same output shape under two different parameterizations.
+    keys = ('width', 'depth', 'pair_features', 'mutation_base', 'split_scale', 'snp_bins', 'snp_mix')
+    changed = [key for key in keys if source['config'].get(key) != cfg[key]]
+    if changed:
+        raise ValueError(f'Incompatible initial policy settings: {", ".join(changed)}')
+    policy = {k: v for k, v in source['model'].items() if not k.startswith('flow')}
+    state = model.state_dict()
+    if policy.keys() != {k for k in state if not k.startswith('flow')}:
+        raise ValueError('Incompatible initial policy parameters')
+    for key, tensor in policy.items():
+        if (tensor.shape != state[key].shape or tensor.dtype != state[key].dtype
+                or not torch.isfinite(tensor).all()):
+            raise ValueError(f'Invalid initial policy parameter: {key}')
+    model.load_state_dict({**state, **policy})
+    return dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest(), step=source['step'])
+
+
+def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None,initial_policy=None):
+    if initial_policy is not None and resume is not None:
+        raise ValueError('initial_policy cannot be combined with resume')
     if resume:
         saved=read_checkpoint(resume)
         if options.keys() - set(LOG_SETTINGS):
@@ -129,6 +156,8 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
     obs_map={o.name:o for o in observations}
     dataset=[o.to_dict() for o in observations]
     model=network(cfg).to(device)
+    if initial_policy is not None:
+        cfg['initialized_from'] = _initialize_policy(model, cfg, initial_policy)
     runner=make_runner(model, observations, cfg['batch'], cfg['rollout_backend'], cfg['explore'],
                        wide_shape=wide_shape(cfg),
                        compact_traces=cfg['compact_traces'], trace_budget_mib=cfg['trace_budget_mib'],
@@ -175,7 +204,8 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
             raise ValueError('A newer training state exists')
     else:
         out.mkdir(parents=True,exist_ok=False)
-        cfg['initialized_from']=None
+        if initial_policy is None:
+            cfg['initialized_from']=None
         cfg['parameters']=sum(p.numel() for p in model.parameters() if p.requires_grad)
         (out/'config.json').write_text(json.dumps(cfg,indent=2))
     def save(step, *, monitor=False):
@@ -227,6 +257,7 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                     else:
                         trace_bytes = max(trace_bytes, sum(x.nbytes for x in scores.trace.fields))
                 q, k, v, mask, groups, _ = rescore(model, paths + reused, chunk=cfg['chunk'], scores=scores)
+                conditional_trace = scores.trace if conditional and scores is not None else None
                 del scores
                 # Only fresh policy draws have comparable behavior scores.
                 n_policy = len(paths) - cfg['explore']
@@ -248,7 +279,9 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                     # Reconstruct this auxiliary stream on resume without changing rollout RNG.
                     aux, count = conditional_loss(
                         model, paths + reused, q, k, pairs=cfg['conditional_pairs'],
-                        chunk=cfg['chunk'], rng=np.random.default_rng([seed, it, micro]))
+                        chunk=cfg['chunk'], rng=np.random.default_rng([seed, it, micro]),
+                        trace=conditional_trace)
+                    del conditional_trace
                     aux_losses.append(aux.detach())
                     pair_count += count
                     loss = loss + cfg['conditional_weight'] * aux
