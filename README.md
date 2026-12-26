@@ -29,6 +29,15 @@ python fit.py --config configs/s6-snp.yaml
 
 The first 32 updates use 128 fresh paths each. Once the 4,096-path replay buffer fills, each update uses 96 fresh paths and 32 replayed paths. Training logs every 10 updates and saves a recovery checkpoint every 25. Every 500 updates it saves a model snapshot and checks 1,024 fresh histories in batches of 128. Add `--seed 2` for a separate fit.
 
+For conditional SubTB with rolling ESS, use the [S6 rolling profile](configs/s6-snp-rolling.yaml) or [S5 rolling profile](configs/s5-snp-rolling.yaml). Each has its own output directory. For a short S6 check that reaches the first replay update, run
+
+```bash
+python -m pytest -q test_conditional_tensor.py test_ess_loss.py
+python fit.py --config configs/s6-snp-rolling.yaml --test-dir smoke-s6-rolling --stop 33
+```
+
+The JSONL log records `conditional_pairs` (legal swaps), `conditional_kl`, `ess_loss` and `ess_scale`. The rolling term compares fresh draws only. Its scale uses their recorded importance weights and up to 4,096 earlier draws in arrival order.
+
 Set `training.snp_bins` to true to use observed SNP positions. Set `training.snp_mix` in [0, 1) to control the initial fraction of conditional breakpoint mass guided by conflicting SNPs. Zero starts from uniform links with the new neural features. The separate `training.split_scale` controls the proposal odds for recombination events. All three leave the physical rates and target unchanged. Start a fresh fit when changing modes. For direct sparse policy calls, use `State.initial(obs, snp_bins=model.snp_bins)`.
 
 The training log includes mean and maximum decisions on fresh policy draws. Compare weight concentration as well as path lengths. See the [CPU pilot and validation](experiments/snp_breakpoints/README.md) for the experimental settings and limits.
@@ -70,7 +79,7 @@ The default file is beside `fit.py`. A relative `--config` path starts in the di
 | `training.conditional_pairs` | Maximum number of adjacent positions tried per path, sampled without replacement. Illegal swaps are skipped. |
 | `training.ess_weight` | Nonnegative scaling of the second-moment penalty for `SubTB` or `ConditionalSubTB`. Zero disables the penalty. Use at least two fresh policy draws of the same observation per microbatch. |
 | `training.ess_prefix_mix` | Fraction of the penalty assigned to prefixes at jumps 1, 4, 8 and 16. Zero uses complete paths only. Prefix estimates use the detached successor flow. |
-| `training.ess_window` | Optional number of past FIFO draws to set the scale of the full-trajectory penalty. The rolling profile uses 256 with high-weight replay. Zero uses only the current microbatch. |
+| `training.ess_window` | Number of past FIFO draws used to scale the full-trajectory penalty. The rolling profiles use 256 on S4 and 4,096 on S5 and S6. Zero uses only the current microbatch. |
 | `training.flow` | Choose `shared` for the state summary, `action_pool` to add legal action embeddings, `detached` to block flow gradients to the encoder, `separate` for a second encoder, or `source` for source-only predictions. |
 | `training.batch`, `accum` | Each update averages gradients over `accum` microbatches of `batch` paths each. The replay and exploration counts apply to each microbatch. |
 | `training.clip_mode`, `clip` | The supplied config uses `independent` with an L2 limit of 10 for each of the encoder, policy and flow parameter groups. Set `clip_mode: global` to apply one limit across the model. |
@@ -135,6 +144,8 @@ For any supported CUDA panel, set `wide_lineages` and `wide_intervals` under `tr
 Increase `wide_lineages` for paths with more simultaneous lineages or `wide_intervals` for more segments per lineage. Larger buffers increase the cost of pair features. A long path with few lineages and segments may only need compact traces. Changing graph dimensions can change the random draw order, so use a new run name when tuning them.
 
 For training, the tensor backend saves pre-action states, reconstructs selected log probabilities from exact jumps and computes gradients in batches of up to `training.chunk` visited states. Replay sends recorded actions to CUDA in one batch and rebuilds their states with a transition graph. Both fresh and replayed paths use the current policy for gradients. Unsupported replay paths use the sparse validator and scorer.
+
+For `ConditionalSubTB`, the trainer gathers sampled pre-action states from those same traces and scores the alternative event order with the dense policy. Both orders use the same physical breakpoint widths and activation checkpoint threshold. Paths without a tensor trace and swaps whose intermediate state exceeds capacity use the sparse scorer. The `fresh_sparse_batches` metric counts only fresh rollout fallback.
 
 By default the trainer saves padded states. With `training.compact_traces: true`, it discards inactive rows in blocks of up to 128 steps, including during replay. It saves coordinates and descendant masks as signed 16-bit integers when both fit and restores them to 64 bits before scoring. The live state stays 64-bit. Compiled training in this mode also compiles the wider graph on demand.
 

@@ -226,7 +226,13 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                         sparse_batches += 1
                     else:
                         trace_bytes = max(trace_bytes, sum(x.nbytes for x in scores.trace.fields))
-                q, k, v, mask, groups, _ = rescore(model, paths + reused, chunk=cfg['chunk'], scores=scores)
+                batch = paths + reused
+                traces = []
+                if conditional and scores is not None and scores.trace is not None:
+                    # Keep both tensor traces just until the alternate orders are scored.
+                    q, k, v, mask, groups, _ = scores.trace.rescore(batch, cfg['chunk'], traces=traces)
+                else:
+                    q, k, v, mask, groups, _ = rescore(model, batch, chunk=cfg['chunk'], scores=scores)
                 del scores
                 # Only fresh policy draws have comparable behavior scores.
                 n_policy = len(paths) - cfg['explore']
@@ -247,8 +253,9 @@ def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
                 if conditional:
                     # Reconstruct this auxiliary stream on resume without changing rollout RNG.
                     aux, count = conditional_loss(
-                        model, paths + reused, q, k, pairs=cfg['conditional_pairs'],
-                        chunk=cfg['chunk'], rng=np.random.default_rng([seed, it, micro]))
+                        model, batch, q, k, pairs=cfg['conditional_pairs'],
+                        chunk=cfg['chunk'], rng=np.random.default_rng([seed, it, micro]), traces=traces)
+                    del traces
                     aux_losses.append(aux.detach())
                     pair_count += count
                     loss = loss + cfg['conditional_weight'] * aux

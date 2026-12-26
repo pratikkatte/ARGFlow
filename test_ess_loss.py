@@ -154,6 +154,47 @@ def test_rolling_scale_and_group_gradient():
     assert window_scale([-1000.]*6, [1000.]*256) == 0.
 
 
+@pytest.mark.parametrize('device', [
+    'cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason='CUDA hardware required'))])
+@pytest.mark.parametrize('n', [128, 96])
+def test_single_panel_rolling_matches_grouped_ess(device, n):
+    """S6 warmup and replay, including transposed scores and masked padding."""
+    from gfn.rolling import rolling_loss, window_scale
+    from likelihood.history import Episode
+
+    def path(weight, obs='panel', source='policy'):
+        return Episode(obs, (), weight - 2., -2., source)
+
+    weights = [-1200. + (i % 13) / 4 for i in range(n)]
+    draws = [path(w) for w in weights]
+    history = [] if n == 128 else [-1199.] * 4094
+    # Exclude the oldest draw, a different observation and an exploration row.
+    past = [] if not history else [
+        path(1000.), path(1000., obs='other'), path(1000., source='proposal'),
+        *[path(w, obs=''.join(('pan', 'el'))) for w in history]]
+    valid = torch.arange(19)[:, None] <= torch.arange(128) % 19
+    scores = torch.full(valid.shape, -.5, dtype=torch.float64).masked_fill(~valid, torch.nan)
+    target = scores.clone()
+    target[0] += target.new_tensor(weights + [1000.] * (128 - n))
+    q = scores.to(device).T.requires_grad_()
+    k = target.to(device).T.requires_grad_()
+    v = torch.full_like(q, torch.nan, requires_grad=True)
+    mask = valid.to(device).T
+
+    loss, scale = rolling_loss(q, k, v, mask, draws, past, 4096)
+    expected_scale = window_scale(weights, history)
+    groups = torch.zeros(128, dtype=torch.long, device=device)
+    expected = expected_scale * ess_loss(q, k, v, mask, groups, n)
+    assert scale == pytest.approx(expected_scale)
+    torch.testing.assert_close(loss, expected, rtol=1e-12, atol=1e-12)
+    grad, = torch.autograd.grad(expected, q)
+    loss.backward()
+    torch.testing.assert_close(q.grad, grad, rtol=1e-12, atol=1e-12)
+    assert k.grad is None and v.grad is None
+    assert not q.grad[n:].any() and not q.grad[~mask].any()
+
+
 def test_rolling_settings(monkeypatch):
     monkeypatch.chdir(ROOT)
     settings = training_settings(17, config=load_config(ROOT/'configs/s4-rolling-5k.yaml'))

@@ -414,11 +414,24 @@ class TensorTrace:
         positions = (valid.cumsum(0)-1)*len(paths) + torch.arange(len(paths), device=valid.device)
         self.indices = positions.flatten().index_select(0, visits)
 
-    def _score(self, actions, *fields):
+    def pair_inputs(self, rows, times):
+        """Gather pre-action states and both physical actions at selected depths."""
+        # Rows frozen during graph expansion can resume out of order. Invert
+        # the same depth mapping used for rescoring, including replay traces.
+        visits = self.indices.new_empty(self.valid.numel())
+        visits.scatter_(0, self.indices, torch.arange(len(self.indices), device=visits.device))
+        offsets = times * len(self.paths) + rows
+        first = visits[offsets]
+        second = visits[offsets + len(self.paths)]
+        fields = [x.index_select(0, first) for x in self.fields]
+        state = BatchedState(*(x.long() for x in fields[:3]), *fields[3:], self.runner.obs)
+        return state, self.actions[first], self.actions[second]
+
+    def _score(self, actions, *fields, need_value=True):
         r = self.runner
         state = BatchedState(*(x.long() for x in fields[:3]), *fields[3:], r.obs)
         f = r.builder(state)
-        lp, v = r.policy(f)
+        lp, v = r.policy(f, need_value=need_value)
         kind, i, j = actions.unbind(1)
         K = r.policy.K
         # Reconstruct the menu column from the physical jump, independently
@@ -442,20 +455,26 @@ class TensorTrace:
         k = r.rates[kind] - f.rate.log()
         return q, k, v
 
-    def rescore(self, batch, chunk):
+    def score_chunks(self, actions, fields, chunk, *, need_value=True):
+        """Score physical actions with the same memory bound for both orders."""
+        r = self.runner
+        for start in range(0, len(actions), chunk):
+            sl = slice(start, start+chunk)
+            args = (actions[sl], *(x[sl] for x in fields))
+            if r.device.type == 'cuda' and torch.cuda.memory_allocated(r.device) > r.activation_limit:
+                from torch.utils.checkpoint import checkpoint
+                yield checkpoint(self._score, *args, need_value=need_value, use_reentrant=False)
+            else:
+                yield self._score(*args, need_value=need_value)
+
+    def rescore(self, batch, chunk, *, traces=None):
         from .paths import rescore
         r = self.runner
         if tuple(batch[:len(self.paths)]) != self.paths:
             raise ValueError('Tensor trace and training paths differ')
-        pieces = []
-        for start in range(0, len(self.actions), chunk):
-            sl = slice(start, start+chunk)
-            args = (self.actions[sl], *(x[sl] for x in self.fields))
-            if r.device.type == 'cuda' and torch.cuda.memory_allocated(r.device) > r.activation_limit:
-                from torch.utils.checkpoint import checkpoint
-                pieces.append(checkpoint(self._score, *args, use_reentrant=False))
-            else:
-                pieces.append(self._score(*args))
+        if traces is not None:
+            traces.append(self)
+        pieces = self.score_chunks(self.actions, self.fields, chunk)
         def restore(xs):
             values = torch.cat(xs)
             return values.new_zeros(self.valid.numel()).scatter(0, self.indices, values).view_as(self.valid).T
@@ -472,7 +491,7 @@ class TensorTrace:
             if replay is None:
                 tq, tk, tv, tm, _, _ = rescore(r.model, tail, chunk=chunk)
             else:
-                tq, tk, tv, tm, _, _ = replay.rescore(tail, chunk)
+                tq, tk, tv, tm, _, _ = replay.rescore(tail, chunk, traces=traces)
                 if not tq.isfinite().all():
                     raise ValueError('Unsupported action in tensor replay')
             def combine(x, y):

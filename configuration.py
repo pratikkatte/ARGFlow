@@ -304,6 +304,7 @@ COMPATIBLE_SOURCES = {
         "977f887c6cd314ce6783c967e7c8cb2afd9eaef8fdee943c003b2cdb9bc00e81",
     },
     "configuration.py": {
+        "e1a61af4ff700260c61c95729119969082c276bacf65c108da4df1b1ec580f56",
         "7eb2bc1742954b3e0ae63847c27851002dd906d0791aeaa3ec7f955b48b7ba93",
         "358bb23bd8f8b7a7ce5d8f4f01fc32bd322d60a1ea000c517d5e63ea04898eb4",
         "a0c3fbdba5de47d8cc7888ce55a58b32d86bf69f25f7145933745df0fb5a1bb7",
@@ -316,7 +317,13 @@ COMPATIBLE_SOURCES = {
         "26274140461a0b28500138a17ee9a1a455fe57df7915d88e74cca51f6782f158",
         "014b2266553f8afa09aec5b1afa9060aa9af9e307dcf98faf2e88cea4fe3f661",
     },
+    # Trace collection is optional. Existing SubTB runs use the same scorer,
+    # and changed auxiliary losses still have independent source checks.
+    "training/tensor_rollout.py": {
+        "c71bef607d7c56f302f08827e467579d630f1d420dece4fe39a0713e6b8fae61",
+    },
     "training/engine.py": {
+        "e49894db6568a8d5d17437fb0835af702b084e8af800374911fbcf0f4b6476c2",
         "d6a894f74c902908a130c38e0a47abb29ca9498a9a10bfb94e97fbc0d673a4d8",
         "182b5fe79d9f0b600090b7c09eea7772f5ed4cb1413fd6de5cdf63703b1a6545",
         "a8c3f13a302fac2750469506cbae3c9643db07e7420cc817082f098eb3ebec30",
