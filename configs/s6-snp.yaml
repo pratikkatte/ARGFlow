@@ -1,0 +1,54 @@
+# S6 CUDA fit. Use --seed 2 for the second seed.
+seeds: [1, 2]
+all_seeds: false
+observation: data/S6/test.jsonl
+run: s6-snp-quarter-5k-b128
+variant: default
+training:
+  device: cuda
+  rollout_backend: tensor
+  threads: 1
+  steps: 5000
+  width: 32
+  depth: 2
+  pair_features: true
+  flow: shared
+  flow_prior: true
+  mutation_base: unit
+  snp_bins: true
+  snp_mix: 0.5
+  split_scale: 0.25
+  amp: false
+  objective: SubTB
+  lam: 0.99
+  tb_weight: 0.0
+  lr: 0.001
+  flow_lr: 0.002
+  decay_steps: null  # Use all 5,000 updates for cosine decay.
+  min_lr_ratio: 0.1
+  clip_mode: independent
+  clip: 10.0
+  batch: 128
+  accum: 1
+  explore: 0
+  replay: 32  # Included in the batch once the replay buffer is full.
+  replay_mode: high_weight
+  capacity: 4096
+  replay_top_fraction: 0.1
+  chunk: 1024
+  cap: 10000
+  save_every: 25
+  snapshot_every: 500
+  log_every: 5
+  probe_every: 0
+evaluation:
+  monitor_every: 500
+  device: cuda
+  rollout_backend: auto
+  master: 63021
+  key_step: 5000
+  banks: 10
+  draws: 1024
+  batch: 128
+  cap: 10000
+  paired_keys: true

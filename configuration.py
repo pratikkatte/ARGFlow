@@ -13,7 +13,7 @@ CONFIG = ROOT / "config.yaml"
 # Defaults for options absent from older YAML files and checkpoints.
 ROLLOUT_BACKENDS = ("auto", "sparse", "tensor", "compiled")
 DEFAULT_ROLLOUT_BACKEND = "auto"
-TRAINING_DEFAULTS = dict(objective="SubTB", flow="shared", accum=1, split_scale=1., clip_mode="global",
+TRAINING_DEFAULTS = dict(snp_bins=False, snp_mix=0.5, objective="SubTB", flow="shared", accum=1, split_scale=1., clip_mode="global",
                          rollout_backend=DEFAULT_ROLLOUT_BACKEND,
                          decay_steps=None, min_lr_ratio=.1, snapshot_every=500, probe_every=0)
 LOG_SETTINGS = ("log_every", "probe_every")
@@ -104,8 +104,8 @@ def configure(options):
     _counts(cfg, "capacity replay explore snapshot_every log_every probe_every", minimum=0)
     if cfg["width"] < 2:
         raise ValueError("width must be at least two")
-    if any(type(cfg[k]) is not bool for k in ("amp", "pair_features", "flow_prior")):
-        raise ValueError("Use true or false for amp, pair_features and flow_prior")
+    if any(type(cfg[k]) is not bool for k in ("amp", "pair_features", "flow_prior", "snp_bins")):
+        raise ValueError("Use true or false for amp, pair_features, flow_prior and snp_bins")
     for key, choices in {
         "device": ("cpu", "cuda"),
         "clip_mode": ("independent", "global"),
@@ -118,12 +118,14 @@ def configure(options):
     }.items():
         if cfg[key] not in choices:
             raise ValueError(f"{key} must be one of {', '.join(choices)}")
-    for key in ("lr", "flow_lr", "clip", "split_scale", "min_lr_ratio", "lam",
+    for key in ("lr", "flow_lr", "clip", "snp_mix", "split_scale", "min_lr_ratio", "lam",
                 "tb_weight", "replay_top_fraction"):
         if type(cfg[key]) not in (float, int) or not math.isfinite(cfg[key]):
             raise ValueError(f"{key} must be a finite number")
     if min(cfg[k] for k in ("lr", "flow_lr", "clip", "split_scale")) <= 0:
         raise ValueError("Learning rates, clip and split_scale must be positive")
+    if not 0 <= cfg["snp_mix"] < 1:
+        raise ValueError("snp_mix must be in [0, 1)")
     if not 0 <= cfg["lam"] <= 1 or not 0 <= cfg["min_lr_ratio"] <= 1:
         raise ValueError("lam and min_lr_ratio must be in [0, 1]")
     if cfg["tb_weight"] < 0 or (cfg["tb_weight"] and cfg["objective"] != "Hybrid"):
@@ -240,7 +242,7 @@ def evaluation_plan():
 
 def normalize_checkpoint(recorded):
     """Translate historical checkpoints for comparison without rewriting their metadata."""
-    recorded = {"files": LEGACY_FILES, "rollout_backend": DEFAULT_ROLLOUT_BACKEND,
+    recorded = {"snp_bins": False, "snp_mix": 0.5, "files": LEGACY_FILES, "rollout_backend": DEFAULT_ROLLOUT_BACKEND,
                 "clip_mode": TRAINING_DEFAULTS["clip_mode"], **recorded}
     if "arm" not in recorded:
         return recorded

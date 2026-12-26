@@ -59,7 +59,7 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=
         if explore or runner.model is not model or any(o != runner.obs for o in observations):
             raise ValueError('Tensor runner does not match rollout')
         return runner.draw(len(observations),rng,cap,scores,clock_rates=clock_rates)
-    states=[State.initial(o) for o in observations]
+    states=[State.initial(o, getattr(model, 'snp_bins', False)) for o in observations]
     actions=[[] for _ in states]
     reward=[0.]*len(states)
     behavior=[0.]*len(states)
@@ -101,8 +101,8 @@ def rollout(model,observations,rng,cap=10000,proposal='unit',explore=0,*,scores=
                 picked=dict(zip(ids,draws))
             else:
                 for s,z in zip(network,lp.numpy()):
-                    cache[s]=z[:len(s.menu)].copy()
-                    cached_actions+=len(s.menu)
+                    cache[s]=z[:s.menu_size].copy()
+                    cached_actions+=s.menu_size
         later=[]
         for i in active:
             s=states[i]
@@ -157,7 +157,7 @@ def rescore(model,batch,*,chunk=512,scores=None):
     groups=[]
     for i,p in enumerate(batch):
         groups.append(labels.setdefault(p.obs,len(labels)))
-        s=State.initial(p.obs)
+        s=State.initial(p.obs, getattr(model, 'snp_bins', False))
         for j,a in enumerate(p.actions):
             k,size=s.selection(a)
             hit=cached.get(s)

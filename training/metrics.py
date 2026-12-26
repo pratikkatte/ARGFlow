@@ -27,7 +27,12 @@ def policy_summary(fresh):
             panels[path.obs.name].append(path)
     if not panels:
         return {"n": 0}
-    results = {name: weight_summary(log_weights(paths))[1] for name, paths in panels.items()}
+    results = {}
+    for name, paths in panels.items():
+        _, row = weight_summary(log_weights(paths))
+        lengths = [p.size for p in paths]
+        row.update(mean_decisions=sum(lengths)/len(lengths), longest=max(lengths))
+        results[name] = row
     if len(results) == 1:
         return next(iter(results.values()))
     return dict(n=sum(row["n"] for row in results.values()), by_observation=results)
@@ -92,10 +97,12 @@ class ClipWindow:
 
 
 def progress_text(cfg, row):
+    lengths = (f"  actions {row['mean_decisions']:.1f} mean / {row['longest']} max"
+               if 'mean_decisions' in row else '')
     return progress_line(
         f"train seed {cfg['seed']}  step {row['step']}/{cfg['steps']}  "
         f"{cfg['objective']} loss {row['loss']:.5g}  lr {row['lr']:.3g}  {row['seconds']:.1f}s",
-        weight_text(row),
+        weight_text(row) + lengths,
         f"grad {row['grad']:.3g} (encoder {row['grad_encoder']:.3g}, "
         f"policy {row['grad_policy']:.3g}, flow {row['grad_flow']:.3g})",
         f"clip {row['clip_fraction']:.1%} ({row['clip_updates']} updates)",

@@ -3,7 +3,8 @@ import torch
 from policy import Policy
 
 def network(config):
-    return Policy(split_scale=config.get("split_scale",1.),**{k:config[k] for k in ('width','depth','flow','pair_features','amp',
+    return Policy(snp_bins=config.get("snp_bins", False), snp_mix=config.get("snp_mix", 0.5),
+                  split_scale=config.get("split_scale",1.),**{k:config[k] for k in ('width','depth','flow','pair_features','amp',
                                            'mutation_base','flow_prior')})
 
 def read_checkpoint(path):

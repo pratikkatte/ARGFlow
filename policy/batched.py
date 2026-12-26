@@ -23,6 +23,8 @@ class TensorFeatures:
     links: torch.Tensor
     rate: torch.Tensor
     flow_features: torch.Tensor
+    first_link: torch.Tensor
+    site_flags: torch.Tensor
 
 
 class FeatureBuilder:
@@ -134,7 +136,9 @@ class FeatureBuilder:
         sites = torch.cat((covered[..., None].float(), geometry, relations,
                            self.near.expand(B, K, m, 5)), -1)
         counts = (covered.sum(-1), (covered & pending).sum(-1), present.sum(-1))
-        return sites, covered.float()/max(m, 1), counts, compatible, eligible, presenters
+        # Exact integers, also for mixed precision. Inactive sites have flag 0.
+        flags = (covered & pending).to(torch.uint8) + inside.to(torch.uint8)
+        return sites, covered.float()/max(m, 1), counts, compatible, eligible, presenters, flags
 
     def __call__(self, state):
         o = self.obs
@@ -160,7 +164,7 @@ class FeatureBuilder:
         size = self.pop[state.bits]
         segments = torch.stack((state.left/L, state.right/L, span/L, size/o.n,
                                 complete.float()), -1)
-        sites, site_weight, counts, compatible, eligible, presenters = self._sites(state, starts, segments)
+        sites, site_weight, counts, compatible, eligible, presenters, flags = self._sites(state, starts, segments)
         covered, pending, present = counts
         compatible = compatible & (self.j < state.counts[:, None]) & active[:, None]
         eligible = eligible & active[:, None]
@@ -191,4 +195,4 @@ class FeatureBuilder:
         prior = rem*(math.log(o.kappa) - mutation.log1p()) if o.kappa else torch.zeros_like(rem)
         flow = torch.stack((initial.double(), prior), 1)
         return TensorFeatures(globals_, lines, tokens, weight, extra, presenters, state.counts,
-                              active, compatible, eligible, links, rate, flow)
+                              active, compatible, eligible, links, rate, flow, first+1, flags)

@@ -1,0 +1,54 @@
+# CPU benchmark defaults. pilot.py sets the panel, seed, SNP bins and split odds.
+seeds:
+- 1
+- 2
+all_seeds: true
+observation: data/S6/test.jsonl
+output_dir: results
+run: s6-cpu-pilot
+variant: default
+paths:
+  runs: runs
+  train: train
+  eval: eval
+  fit: '{seed}/{variant}'
+  latest: latest.pt
+  snapshot: step{step:06d}.pt
+  history: train.jsonl
+training:
+  device: cpu
+  rollout_backend: auto
+  threads: 1
+  steps: 40
+  width: 32
+  depth: 2
+  pair_features: true
+  flow: shared
+  flow_prior: true
+  mutation_base: unit
+  split_scale: 1.0
+  amp: false
+  objective: SubTB
+  lam: 0.99
+  tb_weight: 0.0
+  lr: 0.001
+  flow_lr: 0.002
+  decay_steps: 50000
+  min_lr_ratio: 0.1
+  clip_mode: independent
+  clip: 10.0
+  batch: 4
+  accum: 1
+  explore: 0
+  replay: 1
+  replay_mode: high_weight
+  capacity: 32
+  replay_top_fraction: 0.1
+  chunk: 256
+  cap: 10000
+  save_every: 10
+  snapshot_every: 10
+  log_every: 1
+  probe_every: 0
+  snp_bins: false
+  snp_mix: 0.5

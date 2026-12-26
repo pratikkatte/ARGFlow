@@ -58,6 +58,8 @@ def training_sources(settings, config_digest):
              "policy/batched.py", "policy/dense.py", "likelihood/history.py",
              "gfn/objectives.py", "configuration.py", settings["data"]]
     # Keep the manifest key stable for alternate YAML files and legacy runs.
+    if settings.get("snp_bins"):
+        files.append("policy/snp.py")
     sources = {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in files}
     sources["config.yaml"] = config_digest
     return sources

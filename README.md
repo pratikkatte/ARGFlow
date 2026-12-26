@@ -2,6 +2,22 @@
 
 Run `python fit.py` from this directory to train on S4 with the [default configuration](config.yaml). It uses the shared flow head, SubTB, compiled CUDA rollouts and 50,000 updates with cosine decay. Seed 1 writes to `results/runs/s4-shared-compiled-50k/train/1/default/`. To train the previous S5 setup, run `python fit.py --config configs/s5-5k.yaml`.
 
+## SNP-informed S6 GPU training
+
+The S6 configuration runs 5,000 updates on CUDA using tensor rollouts, 128 paths per update, SNP guidance with `snp_mix: 0.5` and `split_scale: 0.25`. Seed 1 writes to `results/runs/s6-snp-quarter-5k-b128/train/1/default/`. The 40-update pilot has a different run name. Keep its original YAML and checkout for resuming it because the trainer checks source hashes.
+
+```bash
+python -m pytest -q test_snp_bins.py
+python fit.py --config configs/s6-snp.yaml --dry-run
+python fit.py --config configs/s6-snp.yaml
+```
+
+The first 32 updates use 128 fresh paths each. Once the 4,096-path replay buffer fills, each update uses 96 fresh paths and 32 replayed paths. Training logs every 5 updates and saves a recovery checkpoint every 25. Every 500 updates it saves a model snapshot and checks 1,024 fresh histories in batches of 128. Repeat the training command to resume, or add `--seed 2` for a separate fit.
+
+Set `training.snp_bins` to true to use observed SNP positions. Set `training.snp_mix` in [0, 1) to control the initial fraction of conditional breakpoint mass guided by conflicting SNPs. Zero starts from uniform links with the new neural features. The separate `training.split_scale` controls the proposal odds for recombination events. All three leave the physical rates and target unchanged. Start a fresh fit when changing modes. For direct sparse policy calls, use `State.initial(obs, snp_bins=model.snp_bins)`.
+
+The training log includes mean and maximum decisions on fresh policy draws. Compare weight concentration as well as path lengths. See the [CPU pilot and validation](experiments/snp_breakpoints/README.md) for the experimental settings and limits.
+
 ## Run a fit
 
 Use Python 3.10 or later on Linux. For GPU training, use a CUDA-enabled PyTorch build compatible with the node's driver. After activating the environment, run

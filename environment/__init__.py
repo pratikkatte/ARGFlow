@@ -1,7 +1,7 @@
 """Sparse Hudson CwR. Integer links, continuous labelled SNP positions, time in 2Ne."""
 from dataclasses import dataclass, asdict
 from functools import cached_property, lru_cache
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from itertools import combinations
 from typing import Tuple
 import json
@@ -69,6 +69,12 @@ class Observation:
         return tuple(sum(int(row[j]) << i for i,row in enumerate(self.genotypes))
                      for j in range(self.m))
 
+    @cached_property
+    def snp_edges(self):
+        # A link j separates sites x < y iff x < j <= y. Repeated cuts
+        # (sites in the same base) must never create an empty action.
+        return tuple(sorted({1, self.length, *(int(p)+1 for p in self.positions)}))
+
     def to_dict(self): return asdict(self)
 
     @classmethod
@@ -110,6 +116,15 @@ def _mutation(i):
 def _split_bins(i,first,links):
     k=min(links,8)
     return tuple(Action('R',i,first+j*links//k,first+(j+1)*links//k) for j in range(k))
+
+
+@lru_cache(maxsize=8192)
+def _snp_bins(obs, i, first, links):
+    edges = obs.snp_edges
+    lo = bisect_right(edges, first) - 1
+    hi = bisect_left(edges, first + links)
+    return tuple(Action('R', i, max(first, edges[j]), min(first+links, edges[j+1]))
+                 for j in range(lo, hi))
 
 
 def join(x,y):
@@ -170,10 +185,11 @@ class State:
     obs: Observation
     lineages: Tuple[Lineage,...]
     pending: int
+    snp_bins: bool = False  # Menu representation only. Recorded actions use exact links.
 
     @classmethod
-    def initial(cls,obs):
-        return cls(obs,tuple(((0,obs.length,1<<i),) for i in range(obs.n)),(1<<obs.m)-1)
+    def initial(cls,obs,snp_bins=False):
+        return cls(obs,tuple(((0,obs.length,1<<i),) for i in range(obs.n)),(1<<obs.m)-1,snp_bins)
 
     @cached_property
     def material(self):
@@ -218,10 +234,14 @@ class State:
     def splits(self):
         """Lineage indices and bin counts in menu order."""
         if self.terminal or not self.obs.rho: return ()
+        if self.snp_bins:
+            return tuple((i,len(self._bins(i))) for i,x in enumerate(self.material) if x.links)
         return tuple((i,min(x.links,8)) for i,x in enumerate(self.material) if x.links)
 
     def _bins(self,i):
         x=self.material[i]
+        if self.snp_bins:
+            return _snp_bins(self.obs, i, x.segments[0][0]+1, x.links)
         return _split_bins(i,x.segments[0][0]+1,x.links)
 
     @property
@@ -275,7 +295,7 @@ class State:
                 if a.stop==-1 and 0<=i<j<len(self.lineages) and self.compatible(i,j): return
             elif a.kind=='R' and self.obs.rho and 0<=i<len(self.lineages):
                 first,links=self._link_span(a)
-                if a.stop==-1 or a in _split_bins(i,first,links): return
+                if a.stop==-1 or a in self._bins(i): return
         raise ValueError(f'Unsupported action {a}')
 
     def selection(self,a):
@@ -289,7 +309,11 @@ class State:
                     bins=self._bins(i)
                     if a.stop==-1:
                         first,links=self._link_span(a)
-                        bid=((a.j-first+1)*count-1)//links
+                        if self.snp_bins:
+                            edges = self.obs.snp_edges
+                            bid = bisect_right(edges,a.j) - bisect_right(edges,first)
+                        else:
+                            bid=((a.j-first+1)*count-1)//links
                     else:
                         bid=bins.index(a)
                     return offset+bid,bins[bid].size
@@ -316,7 +340,7 @@ class State:
         x=self.lineages
         i,j=a.i,a.j
         if a.kind=='M':
-            new=State(self.obs,x,self.pending^(1<<i))
+            new=State(self.obs,x,self.pending^(1<<i),self.snp_bins)
             object.__setattr__(new,'material',self.material)
             return new
         if a.kind=='C':
@@ -326,6 +350,6 @@ class State:
             if a.stop!=-1 and a.size!=1: raise ValueError('Select a link within the bin')
             extra=split(x[i],j)
             kept=self.material[:i]+self.material[i+1:]
-        new=State(self.obs,tuple(t.segments for t in kept)+extra,self.pending)
+        new=State(self.obs,tuple(t.segments for t in kept)+extra,self.pending,self.snp_bins)
         object.__setattr__(new,'material',kept+tuple(Material.build(self.obs,v) for v in extra))
         return new

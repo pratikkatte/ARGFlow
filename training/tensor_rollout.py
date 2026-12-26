@@ -7,7 +7,7 @@ from environment import Action
 from environment.batched import BatchedState
 from likelihood.history import Episode
 from policy.batched import FeatureBuilder
-from policy.dense import DensePolicy, breakpoint_bounds
+from policy.dense import DensePolicy
 
 
 def make_runner(model, observations, batch, backend='auto', explore=0):
@@ -69,7 +69,7 @@ class TensorRollout:
         self.state = BatchedState.initial(obs, batch, device, K, S)
         self.rows = torch.arange(batch, device=device)
         self.P = len(self.policy.left)
-        self.M_start = self.P + 8*K
+        self.M_start = self.P + self.policy.n_bins*K
         self.noise = torch.zeros((batch, self.M_start+obs.m), device=device, dtype=torch.float64)
         self.random_links = torch.zeros((2, batch), device=device, dtype=torch.int64)
         self.rates = torch.tensor([1., obs.rho, obs.kappa], device=device, dtype=torch.float64).log()
@@ -94,7 +94,7 @@ class TensorRollout:
         rows = self.rows
         active = f.active
         # Check the entire legal support, including interior padding holes.
-        valid_bins = (self.policy.bins < f.links[..., None]).flatten(1)
+        valid_bins = self.policy.valid_bins(f).flatten(1)
         support = torch.cat((f.compatible, valid_bins, f.eligible), 1)
         invalid = (lp.isfinite() != support).any(1) | (lp.isnan().any(1))
         invalid |= (lp.exp().sum(1) - active.double()).abs() > 1.e-10
@@ -103,8 +103,10 @@ class TensorRollout:
         split = ~(coal | mut)
         kind = split.long() + 2*mut.long()
         pair = col.clamp_max(self.P-1)
-        line = ((col-self.P)//8).clamp(0, self.policy.K-1)
-        lo, hi = breakpoint_bounds(f.links[rows, line], (col-self.P) % 8)
+        n_bins = self.policy.n_bins
+        line = ((col-self.P)//n_bins).clamp(0, self.policy.K-1)
+        lo, hi = self.policy.selected_bounds(f.first_link[rows, line], f.links[rows, line],
+                                              (col-self.P) % n_bins)
         width = torch.where(split, hi-lo, 1).clamp_min(1)
 
         # Exact discrete uniformity, independent of the Gumbel stream. Reject
@@ -113,7 +115,7 @@ class TensorRollout:
         reject = (1 << 62) % width
         draw = torch.where(first < reject, second, first)
         invalid |= active & (draw < reject)
-        link = state.left[rows, line, 0] + 1 + lo + draw % width
+        link = lo + draw % width
         i = torch.where(coal, self.policy.left[pair], torch.where(mut, col-self.M_start, line))
         j = torch.where(coal, self.policy.right[pair], torch.where(mut, -1, link))
         weight = self.rates[kind] - f.rate.log()
@@ -341,10 +343,16 @@ class TensorTrace:
         line = i.clamp_max(K-1)[:, None]
         length = f.links.gather(1, line).flatten().clamp_min(1)
         first = state.left[:, :, 0].gather(1, line).flatten()+1
-        bid = ((j-first+1)*length.clamp_max(8)-1)//length
-        lo, hi = breakpoint_bounds(length, bid)
+        if r.policy.intervals is None:
+            bid = ((j-first+1)*length.clamp_max(8)-1)//length
+        else:
+            # All replayed R actions store physical links, including those
+            # collected with a different partition. Count preceding bins.
+            bid = (r.policy.intervals.high <= j[:, None]).sum(1)
+            bid = torch.where(kind == 1, bid, 0)
+        lo, hi = r.policy.selected_bounds(first, length, bid)
         col = torch.where(kind == 0, pair,
-                          torch.where(kind == 1, r.P+8*i+bid, r.M_start+i))
+                          torch.where(kind == 1, r.P+r.policy.n_bins*i+bid, r.M_start+i))
         width = torch.where(kind == 1, hi-lo, 1)
         q = lp.gather(1, col[:, None]).flatten() - width.double().log()
         k = r.rates[kind] - f.rate.log()

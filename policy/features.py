@@ -1,4 +1,5 @@
 """Pack live material and valid actions without genomic or state-space grids."""
+from typing import Optional
 from bisect import bisect_left
 from dataclasses import dataclass
 from functools import lru_cache
@@ -105,6 +106,7 @@ class Packed:
     flow_features: torch.Tensor
     max_lines: int
     max_menu: int
+    snp_features: Optional[torch.Tensor] = None
 
 
 def _upload(arrays, device):
@@ -135,11 +137,17 @@ def _expand_bins(layout, n_actions):
     return torch.stack((idx, bid, slot[idx]+bid), 1), widths.double().log()
 
 
-def pack(states, device, pair_features=True, mutation_base="unit"):
+def pack(states, device, pair_features=True, mutation_base="unit", snp_mix=0.5):
     """Pack only visited live states. Flattening follows each state's menu order."""
     if not states or any(s.terminal for s in states):
         raise ValueError("Expected a nonempty batch of nonterminal states")
     max_lines = max(len(s.lineages) for s in states)
+    snp = states[0].snp_bins
+    if any(s.snp_bins != snp for s in states):
+        raise ValueError("Cannot mix breakpoint layouts within a policy call")
+    if snp:
+        from .snp import DUMMY, bin_inputs, sparse_rows
+        bin_rows, bin_counts = [], []
     max_menu = 0
     gs, lines, tokens, owner, weights, slots, nls = [], [], [], [], [], [], []
     extra, candidates, events, cand_prior, flow = [], [], [], [], []
@@ -177,10 +185,12 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
             for j in bits(present):
                 presenters[j] = index
             lines.append(shape + (math.log1p(active), math.log1p(present.bit_count())))
-        # The bin layout is compact even when every lineage has eight links
-        # or more. Keep the same C, R, M order as State.menu.
+        # Only nonempty bins appear in the sparse menu, in C, R, M order.
         total = [float(len(s.coalescences)), 0., 0.]
         menu_size = len(s.coalescences) + len(eligible)
+        if snp:
+            bin_rows.extend([DUMMY]*len(s.coalescences))
+            bin_counts.extend([1]*len(s.coalescences))
         for a in s.coalescences:
             candidates.append((b, 0, line_base+a.i, line_base+a.j))
             spans.append(1)
@@ -193,10 +203,16 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
             candidates.append((b, 1, line_base+i, line_base+i))
             spans.append(links)
             menu_size += n_bins
+            if snp:
+                bin_counts.append(n_bins)
+                bin_rows.extend(sparse_rows(s, i))
             cand_prior.append(math.log(mass))
             total[1] += mass
             extra.append((links/L, math.log1p(links)) + (0.,)*7)
         mut_rate = 1. if mutation_base == "unit" else o.kappa
+        if snp:
+            bin_rows.extend([DUMMY]*len(eligible))
+            bin_counts.extend([1]*len(eligible))
         for site in eligible:
             count, _, _, near = data[site]
             i = presenters[site]
@@ -228,7 +244,7 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
     tokens[:, 10] = flags[np.concatenate(sites)+np.asarray(offsets)[owner]]
     candidates = np.asarray(candidates, np.int64)
     spans = np.asarray(spans, np.int64)
-    counts = np.minimum(spans, 8)
+    counts = np.asarray(bin_counts, np.int64) if snp else np.minimum(spans, 8)
     starts = counts.cumsum() - counts
     padding = np.arange(len(states)) * max_menu - (np.cumsum(menu_sizes) - menu_sizes)
     layout = np.column_stack((counts, starts, starts + padding[candidates[:, 0]], spans))
@@ -237,5 +253,14 @@ def pack(states, device, pair_features=True, mutation_base="unit"):
         np.asarray(slots, np.int64), np.asarray(nls, np.int64), np.asarray(extra, np.float32),
         candidates, np.asarray(events, np.float64), np.asarray(cand_prior, np.float64),
         np.asarray(flow, np.float64), layout], device)
-    actions, bin_prior = _expand_bins(layout, sum(menu_sizes))
-    return Packed(*inputs, actions, bin_prior, flow, max_lines, max_menu)
+    snp_features = None
+    if snp:
+        count, start, slot, _ = layout.unbind(1)
+        idx = torch.repeat_interleave(count, output_size=len(bin_rows))
+        bid = torch.arange(len(bin_rows), device=device) - start[idx]
+        actions = torch.stack((idx, bid, slot[idx]+bid), 1)
+        raw, = _upload([np.asarray(bin_rows, np.float64)], device)
+        snp_features, bin_prior = bin_inputs(*raw.unbind(1), snp_mix, idx, len(spans))
+    else:
+        actions, bin_prior = _expand_bins(layout, sum(menu_sizes))
+    return Packed(*inputs, actions, bin_prior, flow, max_lines, max_menu, snp_features)

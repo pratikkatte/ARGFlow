@@ -74,7 +74,7 @@ class Policy(nn.Module):
     subtracting log(action.size) from the corresponding menu log probability.
     """
     def __init__(self, width=32, depth=2, flow='shared', pair_features=True, amp=False,
-                 flow_prior=False, mutation_base='unit', split_scale=1.):
+                 flow_prior=False, mutation_base='unit', split_scale=1., snp_bins=False, snp_mix=0.5):
         super().__init__()
         if flow not in ('shared', 'action_pool', 'detached', 'separate', 'source'):
             raise ValueError("Unknown flow architecture")
@@ -84,6 +84,9 @@ class Policy(nn.Module):
             raise ValueError("Use width >= 2 and depth >= 1")
         if not 0 < split_scale < math.inf:
             raise ValueError("split_scale must be finite and positive")
+        if not 0 <= snp_mix < 1:
+            raise ValueError("snp_mix must be in [0, 1)")
+        self.snp_bins, self.snp_mix = snp_bins, snp_mix
         self.split_scale=split_scale
         self.flow_mode, self.flow_prior = flow, flow_prior
         self.pair_features, self.amp = pair_features, amp
@@ -92,6 +95,8 @@ class Policy(nn.Module):
         self.event = _mlp(width, 2*width, 3)
         self.action = nn.Sequential(nn.Linear(4*width+N_EXTRA, 2*width), nn.SiLU())
         self.choices = nn.Linear(2*width, 3)  # pair / splitting lineage / SNP
+        # Equal bins use eight logits. SNP bins use eight context-dependent
+        # coefficients shared by all intervals of this splitting lineage.
         self.breakpoint = nn.Linear(2*width, 8)
         pool_width = 3 * (2*width) if flow == 'action_pool' else 0
         self.flow_head = _mlp(width+N_GLOBAL+pool_width, 2*width, 1)
@@ -137,7 +142,9 @@ class Policy(nn.Module):
 
     def forward(self, states):
         device = next(self.parameters()).device
-        p = pack(states, device, self.pair_features, self.mutation_base)
+        if states and states[0].snp_bins != self.snp_bins:
+            raise ValueError("Use State.initial(obs, snp_bins=model.snp_bins) for this policy")
+        p = pack(states, device, self.pair_features, self.mutation_base, self.snp_mix)
         amp = self.amp and device.type == 'cuda'
         if amp and not torch.cuda.is_bf16_supported():
             raise RuntimeError("AMP requires CUDA BF16 support. Set amp=False to use FP32.")
@@ -155,7 +162,8 @@ class Policy(nn.Module):
         p_event = (event.double()+event_prior).log_softmax(1)
         p_choice = _group_normalize(choice.double()+p.cand_prior, 3*state+kind, 3*len(states))
         # C and M have one dummy bin, with log probability exactly zero.
-        p_bin = _group_normalize(bins[idx, bid].double()+p.bin_prior, idx, len(choice))
+        scores = ((bins[idx].float()*p.snp_features).sum(-1) if self.snp_bins else bins[idx, bid])
+        p_bin = _group_normalize(scores.double()+p.bin_prior, idx, len(choice))
         logp = (p_choice+p_event[state, kind])[idx] + p_bin
         menu = logp.new_full((len(states)*p.max_menu,), -torch.inf)
         menu.index_copy_(0, slot, logp)
