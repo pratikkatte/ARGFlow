@@ -76,7 +76,7 @@ class Policy(nn.Module):
     def __init__(self, width=32, depth=2, flow='shared', pair_features=True, amp=False,
                  flow_prior=False, mutation_base='unit', split_scale=1.):
         super().__init__()
-        if flow not in ('shared', 'detached', 'separate', 'source'):
+        if flow not in ('shared', 'action_pool', 'detached', 'separate', 'source'):
             raise ValueError("Unknown flow architecture")
         if mutation_base not in ('unit', 'physical'):
             raise ValueError("Unknown mutation base")
@@ -93,18 +93,20 @@ class Policy(nn.Module):
         self.action = nn.Sequential(nn.Linear(4*width+N_EXTRA, 2*width), nn.SiLU())
         self.choices = nn.Linear(2*width, 3)  # pair / splitting lineage / SNP
         self.breakpoint = nn.Linear(2*width, 8)
-        self.flow_head = _mlp(width+N_GLOBAL, 2*width, 1)
+        pool_width = 3 * (2*width) if flow == 'action_pool' else 0
+        self.flow_head = _mlp(width+N_GLOBAL+pool_width, 2*width, 1)
         # Copy after policy initialization for paired seed comparisons.
         self.flow_encoder = copy.deepcopy(self.encoder) if flow == 'separate' else None
         for layer in (self.event[-1], self.choices, self.breakpoint, self.flow_head[-1]):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
 
-    def flow_value(self, summary, features):
+    def flow_value(self, summary, features, pools=()):
         """Apply the same flow head and prior to sparse and dense features."""
         if self.flow_mode == 'detached':
             summary = summary.detach()
-        value = self.flow_head(torch.cat((summary, features.globals), 1)).squeeze(1).double()
+        inputs = torch.cat((summary, features.globals, *pools), 1)
+        value = self.flow_head(inputs).squeeze(1).double()
         initial, prior = features.flow_features.unbind(1)
         if self.flow_prior:
             value = value + prior
@@ -123,7 +125,15 @@ class Policy(nn.Module):
         choice = self.choices(features).gather(1, kind[:, None]).squeeze(1)
         bins = self.breakpoint(features)
         flow = self.flow_encoder(p)[0] if self.flow_encoder is not None else summary
-        return event, choice, bins, self.flow_value(flow, p)
+        pools = ()
+        if self.flow_mode == 'action_pool':
+            # The within-event prior is uniform over legal pairs, links or sites.
+            # One splitting-lineage embedding represents all of its links.
+            weights = (p.cand_prior - p.event_prior[state, kind]).exp().float()
+            pooled = weights.new_zeros(3*len(summary), features.size(-1))
+            pooled.index_add_(0, 3*state+kind, features.float()*weights[:, None])
+            pools = pooled.view(len(summary), 3, -1).unbind(1)
+        return event, choice, bins, self.flow_value(flow, p, pools)
 
     def forward(self, states):
         device = next(self.parameters()).device

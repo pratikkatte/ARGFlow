@@ -46,7 +46,7 @@ def _support(states, K):
 ])
 @pytest.mark.parametrize("sites,flow", [
     (True, "shared"), (True, "detached"), (True, "source"), (True, "separate"),
-    (False, "shared"),
+    (False, "shared"), (True, "action_pool"), (False, "action_pool"),
 ])
 def test_dense_matches_sparse(device, sites, flow):
     K, S = 6, 4
@@ -82,6 +82,48 @@ def test_dense_matches_sparse(device, sites, flow):
     want = gradients(expected, target)
     for a, b in zip(got, want):
         torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-6)
+
+
+@torch.no_grad()
+def test_action_pools_average_legal_jumps():
+    states = _states(True)
+    obs, K, width = states[0].obs, 6, 8
+    f = FeatureBuilder(obs, "cpu", K)(BatchedState.from_states(states, "cpu", K, 4))
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(34)
+        model = Policy(width, 1, flow="action_pool")
+    embeddings, inputs = [], []
+    model.action.register_forward_hook(lambda m, args, out: embeddings.append(out))
+    model.flow_head.register_forward_pre_hook(lambda m, args: inputs.append(args[0]))
+    DensePolicy(model, obs, "cpu", K)(f)
+    actions, = embeddings
+    flow_input, = inputs
+
+    # Enumerate exact jumps from the public menu. Each link in a breakpoint
+    # bin contributes one copy of its splitting lineage's embedding.
+    pairs = list(combinations(range(K), 2))
+    expected = actions.new_zeros(len(states), 3, 2*width)
+    for row, state in enumerate(states):
+        coal = [pairs.index((a.i, a.j)) for a in state.coalescences]
+        split = [len(pairs)+a.i for a in state.menu if a.kind == "R" for _ in range(a.size)]
+        mut = [len(pairs)+K+site for site in state.eligible]
+        for kind, slots in enumerate((coal, split, mut)):
+            if slots:
+                expected[row, kind] = actions[row, slots].mean(0)
+    torch.testing.assert_close(flow_input[:, width+f.globals.shape[1]:], expected.flatten(1))
+
+
+def test_action_pool_flow_gradients_reach_shared_embeddings():
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(34)
+        model = Policy(8, 1, flow="action_pool")
+        model.flow_head[-1].reset_parameters()  # The initial zero head blocks upstream gradients.
+    _, values = model(_states(True)[:-1])
+    values.sum().backward()
+    for layer in (model.encoder.summary[0], model.action[0], model.flow_head[0]):
+        assert layer.weight.grad.norm() > 0
+    for head in (model.event, model.choices, model.breakpoint):
+        assert all(p.grad is None for p in head.parameters())
 
 
 def test_partition_endpoints():

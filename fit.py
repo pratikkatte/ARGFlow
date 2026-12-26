@@ -6,10 +6,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
-from configuration import (CONFIG, LOG_SETTINGS, ROOT, check_training_sources,
+from configuration import (COMPATIBLE_SOURCES, CONFIG, LOG_SETTINGS, ROOT, check_training_sources,
                            parse_config, prefer_conda_packages, training_identity, training_settings)
 
 
@@ -51,6 +52,7 @@ class TrainingFiles:
 
 def training_sources(settings, config_digest):
     files = ["fit.py", "training/engine.py", "training/paths.py", "training/replay.py",
+             "training/metrics.py", "importance.py",
              "training/__init__.py", "policy/__init__.py", "policy/features.py",
              "environment/__init__.py", "environment/batched.py", "training/tensor_rollout.py",
              "policy/batched.py", "policy/dense.py", "likelihood/history.py",
@@ -76,7 +78,10 @@ def validate_resume(root, launch, stamp, sources, expected, stop):
     if not manifests or any(m != manifests[0] for m in manifests):
         raise ValueError(f"Missing or conflicting training manifests for {root}")
     original = manifests[0]
-    if set(original) != set(sources):
+    # Older engine versions did not import the weight diagnostics.
+    legacy = (original.get("training/engine.py") in COMPATIBLE_SOURCES["training/engine.py"]
+              and set(original) == set(sources) - {"training/metrics.py", "importance.py"})
+    if set(original) != set(sources) and not legacy:
         raise ValueError(f"Training source list changed for {root}: {sorted(set(original) ^ set(sources))}")
     check_training_sources(original)
     checkpoint = root / expected["files"]["latest"]
@@ -99,7 +104,19 @@ def validate_resume(root, launch, stamp, sources, expected, stop):
     return original, step
 
 
-def fit(settings, stop, config_digest):
+def monitor_checkpoint(checkpoint, evaluation):
+    """Keep scoring, simulated labels and evaluation RNG out of the trainer."""
+    command = [sys.executable, "-B", "-m", "evaluation.monitor", str(checkpoint),
+               "--draws", str(evaluation["draws"]), "--batch", str(evaluation["batch"]),
+               "--master", str(evaluation["master"])]
+    result = subprocess.run(command, cwd=ROOT)
+    if result.returncode:
+        print(f"Evaluation failed for {checkpoint} (exit {result.returncode}). "
+              "Continuing training. The checkpoint is available for rescoring.",
+              file=sys.stderr, flush=True)
+
+
+def fit(settings, stop, config_digest, evaluation=None):
     from training.engine import train
 
     root = Path(settings["out"])
@@ -124,7 +141,9 @@ def fit(settings, stop, config_digest):
         failure.rename(root / f"failure_{time.time_ns()}.json")
     try:
         options = {k: settings[k] for k in LOG_SETTINGS} if resume else settings
-        train(options, resume=path if resume else None, stop=stop)
+        train(options, resume=path if resume else None, stop=stop,
+              monitor_every=(evaluation or {}).get("monitor_every", 0),
+              on_monitor=lambda ck: monitor_checkpoint(ck, evaluation))
     except BaseException as exc:
         if root.is_dir() and not failure.exists():
             failure.write_text(json.dumps(dict(reason=repr(exc))))
@@ -207,7 +226,7 @@ def main():
         root.parent.mkdir(parents=True, exist_ok=True)
         with root.with_name(root.name + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fit(settings, stop, digest)
+            fit(settings, stop, digest, config.get("evaluation"))
 
 
 if __name__ == "__main__":

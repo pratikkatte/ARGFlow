@@ -52,7 +52,8 @@ def initial_run(tmp_path_factory):
     shutil.copy2(ROOT / "data/S4/test.jsonl", work / "data/S4")
     cfg = yaml.safe_load((work / "config.yaml").read_text())
     cfg.update(observation="data/S4/test.jsonl", output_dir="outputs", run=None)
-    cfg["training"].update(batch=8, explore=0, replay=2, capacity=256)
+    cfg["training"].update(batch=8, explore=0, replay=2, capacity=256, snapshot_every=500,
+                           steps=5000, decay_steps=None, rollout_backend="auto")
     cfg["training"].pop("clip_mode", None)  # Reproduce the legacy global setting.
     cfg["paths"] = LEGACY_FILES.copy()
     (work / "config.yaml").write_text(yaml.safe_dump(cfg))
@@ -74,6 +75,8 @@ def test_evaluation_change_resumes_legacy_fit(initial_run, tmp_path, release, in
     inputs = root.with_name(root.name + ".inputs.json")
     stamp = root / "sources.json"
     sources = json.loads(inputs.read_text())
+    # Earlier training manifests predate the live importance diagnostics.
+    del sources["training/metrics.py"], sources["importance.py"]
     sources["fit.py"] = OLD_LAUNCHER
     sources["configuration.py"] = LOADERS[release]
     sources["training/engine.py"] = "528f4cee19e55bf80a4986280f606a4037ad119fc783a14f4b79c36522e9fca7"

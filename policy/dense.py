@@ -12,6 +12,13 @@ def _normalize(logits, valid):
     return scores.log_softmax(-1).masked_fill(invalid, -torch.inf)
 
 
+def _pool(features, counts):
+    """Mean embedding over legal actions, with an all-zero vector for empty sets."""
+    weights = counts.float()
+    weights = weights / weights.sum(1, keepdim=True).clamp_min(1)
+    return (features.float() * weights.unsqueeze(-1)).sum(1)
+
+
 def breakpoint_bounds(links, bins):
     """Offsets from the first valid link. Out-of-range bins have zero width."""
     count = links.clamp(1, 8)
@@ -64,7 +71,13 @@ class DensePolicy:
         value = None
         if need_value:
             flow = self._encode(model.flow_encoder, f, keep)[0] if model.flow_encoder is not None else summary
-            value = model.flow_value(flow, f).masked_fill(~f.active, 0.)
+            pools = ()
+            if model.flow_mode == 'action_pool':
+                q = p + self.K
+                pools = (_pool(features[:, :p], f.compatible),
+                         _pool(features[:, p:q], f.links),
+                         _pool(features[:, q:], f.eligible))
+            value = model.flow_value(flow, f, pools).masked_fill(~f.active, 0.)
         return model.event(summary), model.choices(features), bins, value
 
     def __call__(self, f, *, need_value=True):

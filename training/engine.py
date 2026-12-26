@@ -11,6 +11,7 @@ from configuration import LOG_SETTINGS, configure, normalize_checkpoint
 from environment import read_data
 from gfn.objectives import objective
 from training import network,read_checkpoint
+from training.metrics import ClipWindow, policy_summary, progress_text
 from training.paths import rollout,rescore,CapExceeded,RolloutScores
 from training.replay import Replay
 from training.tensor_rollout import make_runner
@@ -95,7 +96,7 @@ def atomic_save(obj,path):
     tmp.replace(path)
 
 
-def train(options,resume=None,stop=None):
+def train(options,resume=None,stop=None,*,monitor_every=0,on_monitor=None):
     if resume:
         saved=read_checkpoint(resume)
         if options.keys() - set(LOG_SETTINGS):
@@ -136,6 +137,13 @@ def train(options,resume=None,stop=None):
     files=cfg['files']
     recovery=out/files['latest']
     replay=Replay(cfg['capacity'],cfg['replay_mode'],cfg['replay_top_fraction'])
+    interval = cfg['log_every']
+    clips = ClipWindow(cfg, device, saved.get('clip_window') if resume else None) if interval else None
+    if not interval or len(observations) != 1:
+        if interval and monitor_every:
+            print("Checkpoint evaluation needs a single observation. Logging each observation separately.",
+                  flush=True)
+        monitor_every = 0
     history=[]
     step=0
     elapsed=0.
@@ -159,16 +167,17 @@ def train(options,resume=None,stop=None):
         cfg['initialized_from']=None
         cfg['parameters']=sum(p.numel() for p in model.parameters() if p.requires_grad)
         (out/'config.json').write_text(json.dumps(cfg,indent=2))
-    def save(step):
+    def save(step, *, monitor=False):
         every=cfg['snapshot_every']
-        snapshot=step==cfg['steps'] or (every and (step%every==0 or step==end))
-        latest=step%cfg['save_every']==0 or step==end
+        snapshot=monitor or step==cfg['steps'] or (every and (step%every==0 or step==end))
+        latest=monitor or step%cfg['save_every']==0 or step==end
         if not (snapshot or latest): return
         snap=dict(config=recorded,model=model.state_dict(),step=step)
         if snapshot:
             atomic_save(snap,out/files['snapshot'].format(step=step))
         if not latest: return
         atomic_save(dict(**snap,optimizer=opt.state_dict(),scheduler=scheduler.state_dict(),
+                         clip_window=clips.state() if clips else None,
                          history=history,seconds=elapsed,replay=replay.state(),rng=rng.bit_generator.state,
                          observations=dataset,torch_rng=torch.get_rng_state(),python_rng=random.getstate(),
                          cuda_rng=torch.cuda.get_rng_state() if gpu else None),recovery)
@@ -178,7 +187,6 @@ def train(options,resume=None,stop=None):
     if end < step:
         raise ValueError('Stop precedes current update')
 
-    interval = cfg['log_every']
     stream = open_history(out / files['history'], history) if interval else nullcontext()
     with stream as log:
         for it in range(step + 1, end + 1):
@@ -224,6 +232,8 @@ def train(options,resume=None,stop=None):
             report = interval and (it % interval == 0 or it == end)
             norm, raw = clip_gradients(model, parameters, cfg['clip_mode'], cfg['clip'],
                                        measure_groups=report or probe)
+            if clips:
+                clips.add(norm, raw)
             mean_loss = torch.stack(losses).mean().item()
             if not math.isfinite(mean_loss):
                 raise FloatingPointError('Invalid loss')
@@ -237,6 +247,8 @@ def train(options,resume=None,stop=None):
             if report or probe:
                 row = dict(step=it, loss=mean_loss, lr=lr, grad=norm.item(), seconds=elapsed,
                            fresh=len(fresh), replayed=replayed)
+                row.update(policy_summary(fresh))
+                row.update(clips.summary(reset=report))
                 row.update({'grad_'+name: value.item() for name, value in raw.items()})
                 if gpu:
                     row['memory_mb'] = torch.cuda.max_memory_allocated() / 2**20
@@ -245,7 +257,9 @@ def train(options,resume=None,stop=None):
                 history.append(row)
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
                 if report:
-                    print(f"seed {seed}  step {it}/{cfg['steps']}  loss {mean_loss:.5g}  "
-                          f"lr {lr:.4g}  {elapsed:.1f}s", flush=True)
-            save(it)
+                    print(progress_text(cfg, row), flush=True)
+            due = bool(monitor_every and it % monitor_every == 0)
+            save(it, monitor=due)
+            if due:
+                on_monitor(out/files['snapshot'].format(step=it))
     return model, history

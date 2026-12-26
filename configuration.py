@@ -110,7 +110,7 @@ def configure(options):
         "device": ("cpu", "cuda"),
         "clip_mode": ("independent", "global"),
         "rollout_backend": ROLLOUT_BACKENDS,
-        "flow": ("shared", "detached", "separate", "source"),
+        "flow": ("shared", "action_pool", "detached", "separate", "source"),
         "mutation_base": ("unit", "physical"),
         "objective": ("SubTB", "Hybrid", "DB", "TB", "VI"),
         "replay_mode": ("high_weight", "uniform_fifo", "reservoir", "length", "count",
@@ -187,7 +187,17 @@ def parse_config(source):
     _keys(tr, TRAINING_KEYS, "training", TRAINING_DEFAULTS)
     cfg["training"] = configure(tr)
     if isinstance(cfg.get("evaluation"), dict):
-        cfg["evaluation"].setdefault("rollout_backend", DEFAULT_ROLLOUT_BACKEND)
+        ev = cfg["evaluation"]
+        ev.setdefault("rollout_backend", DEFAULT_ROLLOUT_BACKEND)
+        has_bank = {"master", "draws", "batch"}.issubset(ev)
+        ev.setdefault("monitor_every", 1000 if has_bank else 0)
+        _counts(ev, "monitor_every", minimum=0)
+        if ev["monitor_every"]:
+            if not has_bank:
+                raise ValueError("Checkpoint monitoring needs evaluation master, draws and batch")
+            _counts(ev, "master draws batch")
+            if "monitor.jsonl" in cfg["paths"].values():
+                raise ValueError("monitor.jsonl is reserved for checkpoint evaluation")
     return cfg
 
 
@@ -214,7 +224,8 @@ def evaluation_plan():
     """Validate the additional requirements of the paired S4 evaluation only."""
     cfg = load_config()
     ev = cfg.get("evaluation")
-    _keys(ev, "device rollout_backend master key_step banks draws batch cap paired_keys", "evaluation")
+    _keys(ev, "device rollout_backend master key_step banks draws batch cap paired_keys", "evaluation",
+          optional=("monitor_every",))
     _counts(ev, "master key_step banks draws batch cap")
     if ev["device"] not in ("cpu", "cuda"):
         raise ValueError("evaluation device must be cpu or cuda")
@@ -250,6 +261,7 @@ def training_identity(settings):
 # after comparing the effective settings and validating the remaining sources.
 COMPATIBLE_SOURCES = {
     "fit.py": {
+        "4f40642c2d3ee7e7b876f91dfc100db102cc42221e4728562c1de2a4b7689c17",
         "35a0348572b11936e1dbe24bfc5a3086a27d442113f75930a91806a8a0c60389",
         "bf72ed539f66ae4c5317e285f7b187be8e3e1bed4e88d1f65322b004659de487",
         "6080fa8647200faa7252799f1bd617ea5675cf9b0933910fca903aaf5a9ce8f7",
@@ -257,6 +269,7 @@ COMPATIBLE_SOURCES = {
         "977f887c6cd314ce6783c967e7c8cb2afd9eaef8fdee943c003b2cdb9bc00e81",
     },
     "configuration.py": {
+        "c91421a585932c6e2174f3fd2b956f8364984e5b14f4ccc38ae9868a3cd907fc",
         "cab277a6d4d86bbec678af419b93e731d0e0d17185bd663d90c66bf12e07dbd1",
         "e01d7170fedf382d304f17de204611f174210c4ebd61c632e57cf50521a49c54",
         "b0c0367d040455c18a73ba145f01aa27b85b56543f82412c8701b3ada3cc36fe",
@@ -266,6 +279,7 @@ COMPATIBLE_SOURCES = {
         "014b2266553f8afa09aec5b1afa9060aa9af9e307dcf98faf2e88cea4fe3f661",
     },
     "training/engine.py": {
+        "667ac80ba8a2bdcf914a4f3d7e6097c8d9d3321819b0f8168ed4dd20734aac95",
         "9322d6ceb39fed172dc9a611da32df9b5a772bbe9870a62d03b28f98bab3ff7b",
         "b4148ab4f4be7be1f7608d2871e4ce40bae830e33725acd4a5c6333d9e507d88",
         "528f4cee19e55bf80a4986280f606a4037ad119fc783a14f4b79c36522e9fca7",

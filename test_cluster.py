@@ -159,7 +159,8 @@ def test_named_evaluation_uses_trained_panel(tmp_path, monkeypatch):
 def test_cpu_resume_and_replay(tmp_path):
     # Fill the replay buffer at update 32, just before resuming.
     cfg = yaml.safe_load(CONFIG.read_text())
-    cfg["training"].update(batch=8, accum=1, capacity=256, replay=2, explore=0, replay_mode="high_weight")
+    cfg["training"].update(batch=8, accum=1, capacity=256, replay=2, explore=0,
+                           replay_mode="high_weight", steps=5000, decay_steps=None)
     path = tmp_path / "replay.yaml"
     path.write_text(yaml.safe_dump(cfg))
     cmd = [sys.executable, '-B', 'fit.py', '--seed-index', '0', '--device', 'cpu',

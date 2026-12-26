@@ -28,8 +28,9 @@ def device(request):
             torch.set_num_threads(threads)
 
 
-def test_tensor_paths_replay_and_gradients(device):
-    _check_paths_and_gradients(device, compiled=False)
+@pytest.mark.parametrize("flow", ["shared", "action_pool"])
+def test_tensor_paths_replay_and_gradients(device, flow):
+    _check_paths_and_gradients(device, compiled=False, flow=flow)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA hardware required")
@@ -40,9 +41,9 @@ def test_compiled_graph_replays_with_updated_weights():
         _check_paths_and_gradients("cuda", compiled=True)
 
 
-def _check_paths_and_gradients(device, compiled):
+def _check_paths_and_gradients(device, compiled, flow="shared"):
     obs = Observation("batch", 13, 1., .012, .01, (.5, 9.5), ((1, 0), (0, 1), (0, 0)))
-    model = Policy(8, 1, flow_prior=True, split_scale=1.3)
+    model = Policy(8, 1, flow=flow, flow_prior=True, split_scale=1.3)
     for head in (model.event[-1], model.choices, model.breakpoint, model.flow_head[-1]):
         head.reset_parameters()
     model.to(device)

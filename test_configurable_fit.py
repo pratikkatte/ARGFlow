@@ -101,6 +101,7 @@ def test_standalone_fit_and_resume(config, tmp_path):
 
 @pytest.mark.parametrize("objective,flow,explore", [
     ("TB", "source", 1), ("DB", "detached", 0), ("VI", "shared", 0),
+    ("SubTB", "action_pool", 0),
 ])
 def test_singleton_without_replay(config, tmp_path, objective, flow, explore):
     """A single fresh path still produces finite losses, including proposal draws."""
