@@ -1,13 +1,10 @@
 """Report how much the largest weights affect the 5k S4 comparison."""
 import csv
-from pathlib import Path
 import numpy as np
 
 from experiments.s4_conditional.reference_eval import write
-from experiments.s4_ess5k.evaluate import RUN, MASTERS
+from experiments.s4_ess5k.evaluate import MASTERS, REPORTS, RUN
 from training.metrics import weight_summary
-
-HERE = Path(__file__).resolve().parent
 
 
 def diagnostics(seed, variant, expected):
@@ -33,10 +30,10 @@ def diagnostics(seed, variant, expected):
 
 
 def summarize():
-    with (HERE/'per_seed.csv').open() as f:
+    with (REPORTS/'per_seed.csv').open() as f:
         rows = [diagnostics(int(r['seed']), r['variant'], float(r['ess_frac']))
                 for r in csv.DictReader(f)]
-    write(HERE/'sensitivity.csv', rows)
+    write(REPORTS/'sensitivity.csv', rows)
     for arm in dict.fromkeys(r['variant'] for r in rows):
         subset = [r for r in rows if r['variant'] == arm]
         print(arm, {k: round(float(np.mean([r[k] for r in subset])), 5)

@@ -1,15 +1,15 @@
-# S5 SNP-guided CUDA fit with conditional matching and rolling ESS. Use --seed 2 for the second seed.
+# S6 ConditionalSubTB with adaptive tempering on fresh policy draws.
 seeds: [1, 2]
 all_seeds: false
-observation: data/S5/test.jsonl
-run: s5-snp-quarter-rolling-5k-b128-wide24x64
-variant: rolling
+observation: data/S6/test.jsonl
+run: s6-snp-quarter-adaptive-ess-5k-b128-wide24x64
+variant: adaptive-ess
 training:
   device: cuda
   rollout_backend: compiled
   wide_lineages: 24
   wide_intervals: 64  # Per lineage, after the initial 14 x 16 graph overflows.
-  compact_traces: true  # Save only visited states, with lossless int16 fields on S5.
+  compact_traces: true  # Save only visited states, with lossless int16 fields on S6.
   trace_budget_mib: 6144  # Per trace. Activations and scratch space use additional memory.
   activation_checkpoint_mib: 49152  # Recompute later chunks above 48 GiB on the 80 GB A100.
   threads: 1
@@ -29,7 +29,7 @@ training:
   conditional_pairs: 8
   ess_weight: 1.0
   ess_prefix_mix: 0.0  # Use complete histories for the ESS penalty.
-  ess_window: 4096  # Use the full FIFO for the rolling scale.
+  ess_gamma: 0.1  # Keep the ESS of tempered weights above 10% of fresh draws.
   lam: 0.99
   tb_weight: 0.0
   lr: 0.001
@@ -49,13 +49,14 @@ training:
   cap: 50000  # Maximum decisions per path, independent of the update count.
   save_every: 25
   snapshot_every: 500
-  log_every: 10  # Report sparse fallback and timing for the logged update.
+  log_every: 1  # Record every update to capture rare weight spikes.
+  progress_every: 10  # Console and W&B.
   probe_every: 0
 evaluation:
   monitor_every: 500
   device: cuda
   rollout_backend: auto
-  master: 561210
+  master: 63021
   key_step: 5000
   banks: 10
   draws: 1024

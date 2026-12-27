@@ -35,7 +35,7 @@ def config(tmp_path):
                             for i in (1, 2)))
     (tmp_path / "storage").mkdir()
     (tmp_path / "results").symlink_to(tmp_path / "storage", target_is_directory=True)
-    cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
+    cfg = yaml.safe_load((ROOT / "configs/s4-conditional-5k.yaml").read_text())
     cfg.pop("evaluation", None)
     cfg.pop("seed", None)
     cfg.update(observation=str(data), seeds=[83], output_dir=str(tmp_path / "results"),

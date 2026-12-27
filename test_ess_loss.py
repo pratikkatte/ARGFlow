@@ -7,7 +7,10 @@ import torch
 
 from configuration import configure, load_config, training_settings
 from fit import training_sources
+from gfn.adaptive import adaptive_loss
 from gfn.ess import ess_loss
+from gfn.tempering import tempered_weights
+from likelihood.history import Episode
 from training.engine import train
 
 
@@ -97,22 +100,24 @@ def test_settings_and_sources(monkeypatch):
                 dict(ess_weight=1., batch=3), dict(ess_weight=1., objective='TB')]:
         with pytest.raises(ValueError, match='ess_'):
             configure({**base, **bad})
-    for name in ('subtb','conditional','ess','prefix'):
+    for name in ('subtb', 'conditional', 'ess', 'prefix', 'adaptive-ess'):
         cfg = load_config(ROOT/f'configs/s4-{name}-5k.yaml')
         settings = training_settings(17, config=cfg)
         sources = training_sources(settings, 'test')
         assert ('gfn/ess.py' in sources) == (name in ('ess','prefix'))
         assert ('gfn/conditional.py' in sources) == (name != 'subtb')
+        assert ('gfn/adaptive.py' in sources) == (name == 'adaptive-ess')
+        assert ('gfn/tempering.py' in sources) == (name == 'adaptive-ess')
 
 
-@pytest.mark.parametrize('variant', ['prefix', 'rolling'])
+@pytest.mark.parametrize('variant', ['prefix', 'adaptive-ess'])
 def test_resume_with_replay_and_logging(tmp_path, variant):
     cfg = load_config(ROOT/f'configs/s4-{variant}-5k.yaml')
     settings = training_settings(17, config=cfg)
     settings.update(data=str(ROOT/settings['data']), steps=4, accum=2, width=8, depth=1,
-                    capacity=8, replay_top_fraction=.5, log_every=1, save_every=1)
-    if variant == 'rolling':
-        settings['ess_window'] = 8
+                    batch=8, replay=2, capacity=8, replay_top_fraction=.5, log_every=1, save_every=1)
+    if variant == 'adaptive-ess':
+        settings['ess_gamma'] = .5
     old_threads = torch.get_num_threads()
     try:
         full, logs = train(dict(settings, out=str(tmp_path/'full')))
@@ -121,9 +126,13 @@ def test_resume_with_replay_and_logging(tmp_path, variant):
         torch.testing.assert_close(full.state_dict(), resumed.state_dict(), rtol=0, atol=0)
         assert logs[-1]['replayed'] == 4
         assert logs[-1]['ess_loss'] == repeated[-1]['ess_loss'] > 0.
-        if variant == 'rolling':
-            assert logs[-1]['ess_scale'] == repeated[-1]['ess_scale'] > 0.
-        for row in logs:
+        for row, restored in zip(logs, repeated, strict=True):
+            if variant == 'adaptive-ess':
+                assert 0 < row['ess_beta'] == restored['ess_beta'] <= 1.
+                fresh = row['fresh'] / settings['accum']
+                assert .5 * fresh <= row['ess_tempered'] == restored['ess_tempered'] <= fresh
+            else:
+                assert 'ess_beta' not in row and 'ess_tempered' not in row
             assert row['loss'] == pytest.approx(row['subtb_loss'] +
                     settings['conditional_weight'] * row['conditional_kl'] +
                     settings['ess_weight'] * row['ess_loss'])
@@ -131,34 +140,87 @@ def test_resume_with_replay_and_logging(tmp_path, variant):
         torch.set_num_threads(old_threads)
 
 
-def test_rolling_scale_and_group_gradient():
-    from types import SimpleNamespace
-    from gfn.rolling import rolling_loss, window_scale
+def test_adaptive_panel_weighting_and_shift_invariance():
+    # In panel a, beta=1/2 makes p=(1/4,3/4) and ESS=1.6 exactly.
+    # Panel b has equal weights and c has only one draw.
+    draws = [Episode(obs, (), 0., 0.) for obs in 'abacbb']
+    q = torch.zeros(7, 1, dtype=torch.float64, requires_grad=True)
+    weights = q.new_tensor([0., 0., math.log(3), 0., 0., 0., 1000.])
+    for shift in (0., 1200.):
+        offsets = q.new_tensor([1., -1., 1., 0., -1., -1., 0.]) * shift
+        loss, beta, ess = adaptive_loss(q, (weights + offsets)[:, None], q.isfinite(), draws, .8)
+        assert beta == pytest.approx((2 * .5 + 3) / 5)
+        assert ess == pytest.approx((2 * 1.6 + 3 * 3) / 5)
+        assert loss.item() == pytest.approx((math.log(2) - math.log(3)/2) * 2/5)
+        grad, = torch.autograd.grad(loss, q)
+        torch.testing.assert_close(grad[:, 0], q.new_tensor([.1, 0., -.1, 0., 0., 0., 0.]))
 
-    def path(obs, w, source='policy'):
-        return SimpleNamespace(source=source, obs=obs, log_reward=math.log(w), log_behavior=0.)
-    draws = [path('a', 1), path('b', 100), path('a', 3), path('c', 50)]
-    past = [path('a', 3), path('b', 1000), path('a', 1),
-            path('a', 1), path('a', 1000, source='proposal')]
-    q = torch.zeros(6, 1, dtype=torch.float64, requires_grad=True)
-    k = q.new_tensor([p.log_reward for p in draws+past[:2]])[:,None]
-    # Window of 4 excludes the oldest "a". Both "b" and "c" are singletons.
-    loss, scale = rolling_loss(q, k, q, q.isfinite(), draws, past, 4)
-    assert scale == pytest.approx((10/2)/(12/4))
+
+def test_adaptive_degenerate_cases():
+    q = torch.zeros(2, 1, dtype=torch.float64, requires_grad=True)
+    k = q.new_tensor([[0.], [1000.]])
+    a, b = (Episode(obs, (), 0., 0.) for obs in 'ab')
+    for paths in ([], [a], [a, b]):
+        loss, beta, ess = adaptive_loss(q, k, q.isfinite(), paths, .5)
+        assert (loss.item(), beta, ess) == (0., 0., 0.)
+        assert not torch.autograd.grad(loss, q)[0].any()
+    for target, expected_beta in [(k, 0.), (q.detach(), 1.)]:
+        loss, beta, ess = adaptive_loss(q, target, q.isfinite(), [a, a], 1.)
+        assert (loss.item(), beta, ess) == (0., expected_beta, 2.)
+        assert not torch.autograd.grad(loss, q)[0].any()
+    with pytest.raises(ValueError):
+        adaptive_loss(q, k, q.isfinite(), [a, Episode('a', (), 0., 0., 'proposal')], .5)
+
+
+def test_adaptive_untempered_matches_full_trajectory_loss():
+    q = torch.zeros(3, 1, dtype=torch.float64, requires_grad=True)
+    k = q.new_tensor([[0.], [.01], [.02]])
+    paths = [Episode('panel', (), 0., 0.)] * 3
+    loss, beta, ess = adaptive_loss(q, k, q.isfinite(), paths, .5)
+    assert beta == 1. and ess > 2.99
+    reference = ess_loss(q, k, q, q.isfinite(), torch.zeros(3, dtype=torch.long), 3)
+    torch.testing.assert_close(loss, reference, rtol=1e-11, atol=1e-15)
+    torch.testing.assert_close(torch.autograd.grad(loss, q)[0], torch.autograd.grad(reference, q)[0])
+
+
+@pytest.mark.parametrize('device', [
+    'cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+        not torch.cuda.is_available(), reason='CUDA hardware required'))])
+@pytest.mark.parametrize('n', [128, 96])
+def test_adaptive_s6_fresh_only_gradient(device, n):
+    """S6 warmup and replay, including transposed scores and masked padding."""
+    weights = [-1200. + i for i in range(n)]
+    draws = [Episode('panel', (), w - 2., -2.) for w in weights]
+    valid = torch.arange(19)[:, None] <= torch.arange(128) % 19
+    scores = torch.full(valid.shape, -.5, dtype=torch.float64).masked_fill(~valid, torch.nan)
+    target = scores.clone()
+    target[0] += target.new_tensor(weights + [1000.] * (128 - n))
+    q = scores.to(device).T.requires_grad_()
+    k = target.to(device).T.requires_grad_()
+    mask = valid.to(device).T
+
+    loss, beta, ess = adaptive_loss(q, k, mask, draws, .1)
+    assert 0. < beta < 1.
+    assert .1 * n <= ess <= .1 * n + 1.e-8
+    p = (2 * beta * q.new_tensor(weights)).softmax(0)
+    assert 1. / p.square().sum().item() == pytest.approx(ess)
+    expected = (1/n - p)[:, None] * mask[:n]
     loss.backward()
-    expected = q.new_tensor([.4, 0., -.4, 0., 0., 0.]) * scale
-    torch.testing.assert_close(q.grad[:,0], expected)
-    assert window_scale([42.], []) == 1.
-    assert window_scale([1000.]*6, [1000.]*256) == pytest.approx(1.)
-    assert window_scale([1000.]*6, [-1000.]*256) == pytest.approx(262/6)
-    assert window_scale([-1000.]*6, [1000.]*256) == 0.
+    torch.testing.assert_close(q.grad[:n], expected, rtol=1e-12, atol=1e-12)
+    assert k.grad is None
+    assert not q.grad[n:].any() and not q.grad[~mask].any()
 
 
-def test_rolling_settings(monkeypatch):
-    monkeypatch.chdir(ROOT)
-    settings = training_settings(17, config=load_config(ROOT/'configs/s4-rolling-5k.yaml'))
-    assert 'gfn/rolling.py' in training_sources(settings, 'test')
-    for bad in [dict(ess_window=-1), dict(ess_window=257), dict(ess_weight=0.),
-                dict(ess_prefix_mix=.1), dict(replay_mode='reservoir'), dict(replay=0)]:
-        with pytest.raises(ValueError, match='ess_window'):
+def test_adaptive_settings():
+    settings = training_settings(17, config=load_config(ROOT/'configs/s4-adaptive-ess-5k.yaml'))
+    assert settings['ess_weight'] > 0 and 0 < settings['ess_gamma'] <= 1
+    for bad in [dict(ess_gamma=-.1), dict(ess_gamma=1.1), dict(ess_gamma=float('nan')),
+                dict(ess_prefix_mix=.1), dict(ess_weight=0.)]:
+        with pytest.raises(ValueError, match='ess_'):
             configure({**settings, **bad})
+    for invalid in ([], [[1.]], [0., float('inf')], [float('nan')]):
+        with pytest.raises(ValueError):
+            tempered_weights(invalid, .1)
+    for gamma in (0., -.1, 1.1, float('nan')):
+        with pytest.raises(ValueError):
+            tempered_weights([1., 2.], gamma)

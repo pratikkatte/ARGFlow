@@ -4,7 +4,7 @@ This experiment tests whether an encoder and policy trained on independent draws
 
 ## Run on a CUDA server
 
-Use the repository root and a Python 3.10+ environment with the packages in `requirements.txt` and CUDA-enabled PyTorch. Allocate one GPU. The existing [S6 rolling profile](../../configs/s6-snp-rolling.yaml) targets an 80 GB A100. Keep run directories on persistent storage when resuming across jobs.
+Use the repository root and a Python 3.10+ environment with the packages in `requirements.txt` and CUDA-enabled PyTorch. Allocate one GPU. The existing [S6 adaptive ESS profile](../../configs/s6-snp-adaptive-ess.yaml) targets an 80 GB A100. Keep run directories on persistent storage when resuming across jobs.
 
 ```bash
 python -m pytest -q test_s6_cache.py test_tensor_conditional.py
@@ -14,11 +14,11 @@ bash experiments/s6_pretrain/run_cuda.sh results/s6-full
 
 The launcher first compares the cached action likelihood and gradients with the full menu on the allocated device. It exits on disagreement or missing CUDA. It reports median forward and backward time for a fixed batch after warm-up, with feature preparation time listed separately. Use `python -m experiments.s6_pretrain.benchmark --device cuda` to run just this check. The results describe supervised scoring. Measure the full fit separately using the logs below.
 
-The smoke test generates 32 training and 8 validation histories, trains one epoch, fine-tunes through update 34 and reloads the checkpoint for update 35. This crosses the replay boundary at update 32. The full launcher generates 5,000 training and 500 validation histories, trains for 10 epochs, selects the best trained epoch by validation likelihood and fine-tunes for 5,000 updates on the reserved S6 observation. Scratch training is a separate command below. Smoke and full runs use the same deterministic simulation streams, so smoke examples are a prefix of the corresponding full split.
+The smoke test generates 32 training and 8 validation histories, trains one epoch, fine-tunes through update 34 and reloads the checkpoint for update 35. This crosses the replay boundary at update 32. The full launcher generates 59,000 training and 5,000 validation histories, trains for 500 epochs in batches of 128 histories (230,500 optimizer steps), selects the best trained epoch by validation likelihood and fine-tunes for 5,000 updates on the reserved S6 observation. Scratch training is a separate command below. Smoke and full runs use the same deterministic simulation streams, so smoke examples are a prefix of the corresponding full split.
 
 For an interrupted run, repeat the original command with `--resume`. Keep `--smoke` when resuming a smoke test. Use a new directory to change the simulation, model or training settings. The supervised fit restores the optimizer and shuffle stream at epoch boundaries. The target fit saves recovery checkpoints every 25 updates and restores the optimizer, replay buffer, scheduler and random streams. The training code checks recorded sources, settings and input hashes.
 
-The launcher accepts `PYTHON`, `WORKERS` (default 4), `CACHE` (default `cuda`) and `CHUNK` (default 2048) as environment variables. Use at least one worker for the launcher. These cache and chunk settings apply to pretraining. Fine-tuning uses the CUDA profile, including a 48 GiB activation checkpoint threshold. Adjust that profile **before** starting if targeting a smaller GPU.
+The launcher accepts `PYTHON`, `WORKERS` (default 4), `CACHE` (default `cpu` for full runs and `cuda` for smoke tests) and `CHUNK` (default 2048) as environment variables. Use at least one worker for the launcher. These cache and chunk settings apply to pretraining. Fine-tuning uses the CUDA profile, including a 48 GiB activation checkpoint threshold. Adjust that profile **before** starting if targeting a smaller GPU.
 
 ## Run individual stages
 
@@ -26,17 +26,19 @@ The standalone generator only needs Python and NumPy. It creates a new directory
 
 ```bash
 run=results/s6-manual
-python -m experiments.s6_pretrain.generate "$run/data" --train-size 5000 --valid-size 500 --workers 4
+python -m experiments.s6_pretrain.generate "$run/data" --train-size 59000 --valid-size 5000 --workers 4
 python -m experiments.s6_pretrain.supervised "$run/pretrain" --data-dir "$run/data" \
-    --device cuda --workers 4 --cache cuda --batch 16 --chunk 2048 --epochs 10
+    --device cuda --workers 4 --cache cpu --batch 128 --chunk 2048 --epochs 500
 python -m experiments.s6_pretrain.finetune "$run/warm" --initial-policy "$run/pretrain/best.pt"
 ```
 
 Pretraining caches fixed simulation features once. It retains all possible event types, every candidate for the demonstrated event type, and all bins for the demonstrated candidate. These are the three normalizers required for the exact action probability. It recomputes learned embeddings and logits after every update. The batch counts complete histories. The chunk limit bounds visited states per backward pass while preserving the batch gradient.
 
+The full run streams cached features from host RAM to CUDA. A 32-history sample suggests about 69 GiB for the full cache alone. Allow additional RAM for histories and workers, or set `CACHE=off` to recompute features.
+
 The GPU cache has a tensor payload limit of half the free device memory at startup. Set `--cache-mib` to tighten the limit. Use `--cache cpu` to stream host features with pinned buffers or `--cache off` to recompute full menus on every pass. Use `--workers 0` on the supervised command for serial packing. Add `--wandb-project PROJECT` to that command for optional pretraining metrics if W&B is installed and configured. The launcher uses local logs by default.
 
-During target adaptation, the model uses conditional SubTB and rolling ESS with 128 paths per update, including 32 replay paths once the 4,096-path FIFO fills. The conditional loss reuses tensor snapshots for legal adjacent swaps and falls back to sparse scoring when a snapshot is unavailable or a swap exceeds tensor capacity. The loss coefficients and rolling normalization match the S6 rolling profile.
+During target adaptation, the model uses conditional SubTB and adaptive ESS with 128 paths per update, including 32 replay paths once the 4,096-path FIFO fills. The conditional loss reuses tensor snapshots for legal adjacent swaps and falls back to sparse scoring when a snapshot is unavailable or a swap exceeds tensor capacity. The loss coefficients and adaptive tempering match the S6 adaptive ESS profile.
 
 | Output under the run directory | Contents |
 |---|---|
@@ -58,7 +60,9 @@ python -m experiments.s6_pretrain.compare "$run"/{scratch,warm}/step{000000,0005
 
 Account for the extra supervised computation when comparing wall time. For a fixed observation, expected log importance weight equals log evidence minus reverse KL from the proposal to the ordered-history posterior. It can improve even when a rare draw dominates the second moment. Report pooled ESS and the largest weight separately. This is one target, so it cannot establish generalization across S6 panels.
 
-## CPU pilot results
+## Historical CPU pilot results
+
+These results used rolling ESS at commit `be4e185`. Current runs use adaptive ESS.
 
 The 512 training panels contained 65,734 actions. The 64 validation panels contained 8,100 actions. Over four epochs (128 optimizer steps) the validation negative log likelihood fell from 6.615 to 6.374 nats per action. Epoch 4 had the lowest validation loss. The model has 42,383 parameters in both arms.
 
@@ -100,7 +104,7 @@ The full 90326 simulation seed is excluded during supervised training and checkp
 
 The pretraining objective sums the negative log action probabilities within each complete history and averages over histories. The separate validation split selects the epoch with the lowest mean negative log probability per history. The flow head is inactive. Fine-tuning transfers the encoder and policy weights only. Both arms use the same seed for a fresh flow head, analytical flow prior, empty replay and optimizer initialization. Neither the adaptation nor the importance sampling evaluation reads the target genealogy.
 
-## Reproduce the CPU pilot
+## Run the CPU pilot with adaptive ESS
 
 Run from the project root in the ARGFlow Python environment. Use a new directory for a new comparison.
 
@@ -113,7 +117,7 @@ python -m experiments.s6_pretrain.compare "$run"/{scratch,warm}/step{000000,0000
     --master 67111 --master 67112 --master 67113 --batch 32 --draws 128 --pool
 ```
 
-The pilot keeps the 5,000-step learning rate schedule and pauses after update 50. It uses the sparse CPU implementation, batch 8, two replay paths and a rolling window of 256. The first 32 updates fill replay. Every update is logged. Step zero is the policy before any updates on the target panel. Removing `--pool` prints one row per independent bank. Pooling accounts for different weight sums across banks.
+The pilot keeps the 5,000-step learning rate schedule and pauses after update 50. It uses the sparse CPU implementation, batch 8, two replay paths and a replay capacity of 256. The first 32 updates fill replay. Every update is logged. Step zero is the policy before any updates on the target panel. Removing `--pool` prints one row per independent bank. Pooling accounts for different weight sums across banks.
 
 To reproduce the second evaluation without retraining, run
 

@@ -19,7 +19,7 @@ done
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 py=${PYTHON:-python}
 workers=${WORKERS:-4}
-cache=${CACHE:-cuda}
+cache=${CACHE:-cpu}
 chunk=${CHUNK:-2048}
 if [[ -e $run && $resume == 0 ]]; then
     echo "Choose a new RUN directory or pass --resume for $run" >&2
@@ -30,11 +30,14 @@ if [[ $resume == 1 && ! -f "$run/data/s6-pretrain-manifest.json" ]]; then
     exit 1
 fi
 
-train=5000
-valid=500
-epochs=10
+train=59000
+valid=5000
+epochs=500
+batch=128
 stop=5000
 if [[ $smoke == 1 ]]; then
+    cache=${CACHE:-cuda}
+    batch=16
     train=32
     valid=8
     epochs=1
@@ -42,7 +45,7 @@ if [[ $smoke == 1 ]]; then
 fi
 
 # Fail early on a CPU-only node or a numerical mismatch.
-"$py" -m experiments.s6_pretrain.benchmark --device cuda --batch 16 --chunk "$chunk"
+"$py" -m experiments.s6_pretrain.benchmark --device cuda --batch "$batch" --chunk "$chunk"
 if [[ $resume == 0 ]]; then
     "$py" -m experiments.s6_pretrain.generate "$run/data" --workers "$workers" \
         --train-size "$train" --valid-size "$valid"
@@ -54,7 +57,7 @@ if [[ $resume == 1 && -f "$run/pretrain/latest.pt" ]]; then
 fi
 "$py" -m experiments.s6_pretrain.supervised "$run/pretrain" \
     --data-dir "$run/data" --train-size "$train" --valid-size "$valid" \
-    --workers "$workers" --cache "$cache" --epochs "$epochs" --batch 16 --chunk "$chunk" "${pre[@]}"
+    --workers "$workers" --cache "$cache" --epochs "$epochs" --batch "$batch" --chunk "$chunk" "${pre[@]}"
 
 fine=(--initial-policy "$run/pretrain/best.pt")
 if [[ $resume == 1 && -f "$run/warm/latest.pt" ]]; then

@@ -1,6 +1,5 @@
 """Plot fit dispersion and learning curves for the 5k S4 comparison."""
 import csv
-from pathlib import Path
 
 import matplotlib
 matplotlib.use('Agg')
@@ -9,18 +8,19 @@ from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
+from experiments.s4_ess5k.evaluate import REPORTS
+
 MODELS = [
     ('subtb', 'SubTB', '#263e62', 'o'),
     ('conditional', 'Conditional', '#ce721c', 's'),
     ('ess', '+ full paths', '#00746e', 'D'),
     ('prefix', '+ prefixes', '#8854a3', '^'),
-    ('rolling', '+ rolling scale', '#af3447', 'v'),
+    ('adaptive-ess', '+ adaptive ESS', '#af3447', 'v'),
 ]
 
 
 def rows(filename):
-    with (HERE/filename).open() as f:
+    with (REPORTS/filename).open() as f:
         return list(csv.DictReader(f))
 
 
@@ -74,7 +74,7 @@ def plot():
             ax.xaxis.set_major_formatter(PercentFormatter(xmax=100, decimals=1))
     fig.text(.044,.047,'The three new losses extend ConditionalSubTB. The posterior reference is an importance-weighted estimate for one S4 panel.',
              color=grey,fontsize=10.5)
-    fig.savefig(HERE/'s4_ess.png', dpi=155, facecolor='white')
+    fig.savefig(REPORTS/'s4_ess.png', dpi=155, facecolor='white')
     plt.close(fig)
 
 
@@ -97,7 +97,7 @@ def plot_tail():
                                   ('SubTB loss','subtb_loss_share')]),
               ('Share of group gradient norms', [('SubTB','subtb_norm_share'),
                             ('Six-draw ESS','ess6_norm_share'), ('With prefixes','prefix6_norm_share'),
-                            ('Rolling scale','rolling_norm_share'), ('Pooled¹','pooled_norm_share')])]
+                            ('Adaptive ESS','adaptive_norm_share'), ('Pooled¹','pooled_norm_share')])]
     for ax,(title,keys) in zip(axes,tables):
         ax.set_title(title, loc='left', pad=14, size=13, color=ink, weight='bold')
         ax.spines[:].set_visible(False)
@@ -118,7 +118,7 @@ def plot_tail():
              color=grey,fontsize=10.5)
     fig.text(.039,.034,'¹ Pooled uses all 3,840 draws for normalization as a diagnostic. Training used batches of eight with six fresh draws after warmup.',
              color=grey,fontsize=10.5)
-    fig.savefig(HERE/'s4_tail.png', dpi=155, facecolor='white')
+    fig.savefig(REPORTS/'s4_tail.png', dpi=155, facecolor='white')
     plt.close(fig)
 
 

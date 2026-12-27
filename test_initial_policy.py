@@ -13,14 +13,14 @@ from training.engine import train
 
 @pytest.fixture
 def settings(tmp_path):
-    profile = load_config(Path(__file__).parent / 'configs/s6-snp-rolling.yaml')
+    profile = load_config(Path(__file__).parent / 'configs/s6-snp-adaptive-ess.yaml')
     cfg = training_settings(1, device='cpu', out=tmp_path / 'warm', config=profile)
     # A tiny synthetic observation for deterministic training and replay tests.
     panel = tmp_path / 'fixture.jsonl'
     panel.write_text(json.dumps(dict(name='fixture', length=2, ne=10000., mu=1e-5,
                                      r=1e-6, positions=[.25], genotypes=[[1], [1], [0]])) + '\n')
     cfg.update(data=str(panel), rollout_backend='sparse', compact_traces=False,
-               batch=4, replay=1, capacity=4, ess_window=4, steps=2, decay_steps=2,
+               batch=4, replay=1, capacity=4, steps=2, decay_steps=2,
                log_every=1, snapshot_every=1, save_every=1)
     return cfg
 

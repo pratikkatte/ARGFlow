@@ -1,6 +1,6 @@
 """Pool raw 5k S4 weights within fit, then compare final fits by paired seed.
 
-Use `python -m experiments.s4_ess5k.summarize subtb conditional ess prefix rolling`
+Use `python -m experiments.s4_ess5k.summarize subtb conditional ess prefix adaptive-ess`
 after running the evaluate module for each seed and arm. Choose an alternate
 --out for sensitivity checks with a subset of arms, seeds or streams.
 """
@@ -16,14 +16,13 @@ from configuration import training_identity
 from experiments.s4_conditional.reference_eval import OUT as REFERENCE, SEEDS, write
 from experiments.s4_conditional.summarize import read, rmse
 from experiments.s4_ess5k.evaluate import (
-    BANKS, BATCH, DRAWS, MASTERS, RUN, STEP, digest, validate_masters,
+    BANKS, BATCH, DRAWS, MASTERS, REPORTS, RUN, STEP, digest, validate_masters,
 )
 from training import read_checkpoint
 from training.metrics import weight_summary
 
-HERE = Path(__file__).resolve().parent
 LOSS_KEYS = {'objective', 'conditional_weight', 'conditional_pairs', 'ess_weight',
-             'ess_prefix_mix', 'ess_window', 'tb_weight', 'lam'}
+             'ess_prefix_mix', 'ess_gamma', 'tb_weight', 'lam'}
 
 
 def load_stream(folder, seed, arm, master, checksum):
@@ -151,6 +150,6 @@ if __name__ == '__main__':
     parser.add_argument('arms', nargs='+')
     parser.add_argument('--masters', type=int, nargs='+', default=MASTERS)
     parser.add_argument('--seeds', type=int, nargs='+', default=SEEDS)
-    parser.add_argument('--out', type=Path, default=HERE)
+    parser.add_argument('--out', type=Path, default=REPORTS)
     torch.set_num_threads(1)
     summarize(**vars(parser.parse_args()))

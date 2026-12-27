@@ -38,10 +38,15 @@ def panel():
 
 
 def evaluate(model, paths, scores, trace, *, pairs=8):
-    q, k, *_ = rescore(model, paths, chunk=37, scores=scores)
+    traces = []
+    if trace is None:
+        q, k, *_ = rescore(model, paths, chunk=37, scores=scores)
+    else:
+        q, k, *_ = trace.rescore(paths, chunk=37, traces=traces)
+        scores.saved_traces = traces
     rng = np.random.default_rng(291)
     value, count = conditional.conditional_loss(model, paths, q, k, pairs=pairs, chunk=17,
-                                                rng=rng, trace=trace)
+                                                rng=rng, traces=traces)
     assert count > 0
     grad = torch.autograd.grad(value, tuple(model.parameters()), allow_unused=True)
     return value.detach(), count, grad, rng.random()
@@ -71,9 +76,9 @@ def test_reuses_fresh_and_replay_traces(snp, device, monkeypatch):
     def no_sparse(*args):
         pytest.fail('unexpected sparse reconstruction')
 
-    monkeypatch.setattr(conditional, '_sparse_swaps', no_sparse)
+    monkeypatch.setattr(conditional, '_sparse_losses', no_sparse)
     actual = evaluate(model, paths, scores, scores.trace)
-    assert scores.trace.replay is not None
+    assert len(scores.saved_traces) == 2
     assert_match(reference, actual)
 
 
@@ -97,7 +102,7 @@ def test_reuses_expanded_trace_with_sparse_replay(monkeypatch):
     paths = fresh + [replace(p, obs=replace(p.obs, name='other')) for p in fresh[:2]]
     reference = evaluate(model, paths, None, None)
     actual = evaluate(model, paths, scores, scores.trace)
-    assert scores.trace.replay is None
+    assert len(scores.saved_traces) == 1
     assert_match(reference, actual)
 
 
@@ -123,13 +128,13 @@ def test_swap_overflow_falls_back_without_resampling(monkeypatch):
     scores.trace = runner.replay_trace([p])
     reference = evaluate(model, [p], None, None)
     hits = []
-    sparse = conditional._sparse_swaps
+    sparse = conditional._sparse_losses
 
     def checked(*args):
         hits.append(1)
         return sparse(*args)
 
-    monkeypatch.setattr(conditional, '_sparse_swaps', checked)
+    monkeypatch.setattr(conditional, '_sparse_losses', checked)
     actual = evaluate(model, [p], scores, scores.trace)
     assert hits == [1]
     assert_match(reference, actual)
@@ -160,7 +165,8 @@ def test_ineligible_mutation_and_blocked_merge_are_ignored():
     p = episode(obs, [Action('C', 0, 1), Action('M', 0), Action('C', 0, 1)])
     runner = TensorRollout(model, obs, 1)
     trace = runner.replay_trace([p])
+    traces = [trace]
     q, k, *_ = trace.rescore([p], chunk=5)
     loss, count = conditional.conditional_loss(model, [p], q, k, pairs=8, chunk=5,
-                                               rng=np.random.default_rng(23), trace=trace)
+                                               rng=np.random.default_rng(23), traces=traces)
     assert count == loss.item() == 0

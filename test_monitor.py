@@ -31,7 +31,7 @@ def test_both_rmse_estimators_match_full_evaluation():
 
 def test_checkpoint_monitor(tmp_path, monkeypatch, capsys):
     ck = tmp_path / "model.pt"
-    cfg = training_settings(load_config()["seeds"][0], device="cpu")
+    cfg = training_settings(17, config=load_config(ROOT / "configs/s4-conditional-5k.yaml"))
     cfg.update(data="data/S4/test.jsonl", width=8, depth=1, wide_lineages=21, wide_intervals=56)
     make_runner = monitor.make_runner
 
@@ -97,7 +97,7 @@ def test_monitor_replaces_repeated_step(tmp_path):
 
 
 def test_fit_launches_an_isolated_monitor_between_updates(tmp_path):
-    cfg = load_config()
+    cfg = load_config(ROOT / "configs/s4-conditional-5k.yaml")
     cfg.update(seeds=[13], observation="data/S4/test.jsonl", run=None,
                output_dir=str(tmp_path), variant="default")
     cfg["training"].update(device="cpu", steps=3, batch=4, width=8, depth=1,

@@ -21,3 +21,4 @@ __pycache__/
 s6-pretrain-train.jsonl
 s6-pretrain-valid.jsonl
 s6-pretrain-manifest.json
+/wandb/

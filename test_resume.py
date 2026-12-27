@@ -52,6 +52,7 @@ def initial_run(tmp_path_factory):
     shutil.copy2(ROOT / "data/S4/test.jsonl", work / "data/S4")
     cfg = yaml.safe_load((work / "config.yaml").read_text())
     cfg.update(observation="data/S4/test.jsonl", output_dir="outputs", run=None)
+    cfg["evaluation"]["monitor_every"] = 0
     cfg["training"].update(batch=8, explore=0, replay=2, capacity=256, snapshot_every=500,
                            steps=5000, decay_steps=None, rollout_backend="auto")
     cfg["training"].pop("clip_mode", None)  # Reproduce the legacy global setting.

@@ -27,9 +27,9 @@ def settings(out, seed, pilot):
     if obs.name != f"S6-{TARGET_SEED}-r1-test-0000" or any(getattr(obs, k) != v for k,v in S6.items()):
         raise ValueError("Unexpected target seed or simulation parameters")
     if pilot:
-        # Match the full profile's replay fraction, warmup and rolling scale limit.
+        # Match the full profile's replay fraction, warmup and adaptive tempering.
         cfg.update(device="cpu", rollout_backend="sparse", compact_traces=False,
-                   batch=8, replay=2, capacity=256, ess_window=256, chunk=512,
+                   batch=8, replay=2, capacity=256, chunk=512,
                    log_every=1, save_every=10, snapshot_every=25)
     return cfg
 

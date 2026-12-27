@@ -1,9 +1,9 @@
-# S4 CPU conditional path matching with a second-moment penalty on fresh draws.
+# S4 CPU conditional path matching with adaptive ESS on fresh draws.
 seeds: [17, 27, 37, 47, 57]
 all_seeds: false
 observation: data/S4/test.jsonl
 run: s4-ess-5k-b8
-variant: rolling
+variant: adaptive-ess
 training:
   device: cpu
   rollout_backend: sparse
@@ -23,7 +23,7 @@ training:
   conditional_pairs: 8
   ess_weight: 1.0
   ess_prefix_mix: 0.0
-  ess_window: 256  # Previous FIFO draws used in the detached second moment
+  ess_gamma: 0.25  # At least 1.5 effective draws among six fresh paths.
   lam: 0.99
   tb_weight: 0.0
   lr: 0.001

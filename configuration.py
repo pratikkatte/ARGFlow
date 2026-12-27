@@ -16,11 +16,13 @@ DEFAULT_ROLLOUT_BACKEND = "auto"
 TRACE_DEFAULTS = dict(compact_traces=False, trace_budget_mib=1280, activation_checkpoint_mib=None,
                       wide_lineages=20, wide_intervals=40)
 CONDITIONAL_DEFAULTS = dict(conditional_weight=10., conditional_pairs=8,
-                            ess_weight=0., ess_prefix_mix=0., ess_window=0)
+                            ess_weight=0., ess_prefix_mix=0., ess_gamma=0.)
 TRAINING_DEFAULTS = dict(snp_bins=False, snp_mix=0.5, objective="SubTB", flow="shared", accum=1, split_scale=1., clip_mode="global",
                          rollout_backend=DEFAULT_ROLLOUT_BACKEND, **TRACE_DEFAULTS, **CONDITIONAL_DEFAULTS,
-                         decay_steps=None, min_lr_ratio=.1, snapshot_every=500, probe_every=0)
-LOG_SETTINGS = ("log_every", "probe_every")
+                         decay_steps=None, min_lr_ratio=.1, snapshot_every=500, probe_every=0,
+                         progress_every=None)
+LOG_SETTINGS = ("log_every", "probe_every", "progress_every")
+RETIRED_SETTINGS = ("ess_window", "replay_gamma")
 TRAINING_KEYS = ("device threads steps width depth pair_features flow_prior mutation_base amp "
                  "lam tb_weight lr flow_lr clip batch explore replay_mode capacity replay "
                  "replay_top_fraction chunk cap save_every log_every")
@@ -101,6 +103,9 @@ def _paths(cfg):
 
 def configure(options):
     """Return the effective training settings used by launch, resume and sampling."""
+    for key in RETIRED_SETTINGS:
+        if key in options:
+            raise ValueError(f"{key} is retired. Use ess_gamma and high_weight replay for a new fit.")
     cfg = {**TRAINING_DEFAULTS, **options}
     if cfg["decay_steps"] is None:
         cfg["decay_steps"] = cfg["steps"]
@@ -108,7 +113,11 @@ def configure(options):
     _counts(cfg, "wide_lineages wide_intervals conditional_pairs")
     if cfg["activation_checkpoint_mib"] is not None:
         _counts(cfg, "activation_checkpoint_mib")
-    _counts(cfg, "capacity replay explore snapshot_every log_every probe_every ess_window", minimum=0)
+    _counts(cfg, "capacity replay explore snapshot_every log_every probe_every", minimum=0)
+    if cfg["progress_every"] is not None:
+        _counts(cfg, "progress_every")
+        if not cfg["log_every"] or cfg["progress_every"] % cfg["log_every"]:
+            raise ValueError("progress_every requires a positive log_every that divides it")
     if cfg["width"] < 2:
         raise ValueError("width must be at least two")
     for key in ("amp", "pair_features", "flow_prior", "snp_bins", "compact_traces"):
@@ -127,7 +136,8 @@ def configure(options):
         if cfg[key] not in choices:
             raise ValueError(f"{key} must be one of {', '.join(choices)}")
     for key in ("lr", "flow_lr", "clip", "snp_mix", "split_scale", "min_lr_ratio", "lam",
-                "tb_weight", "conditional_weight", "ess_weight", "ess_prefix_mix", "replay_top_fraction"):
+                "tb_weight", "conditional_weight", "ess_weight", "ess_prefix_mix", "replay_top_fraction",
+                "ess_gamma"):
         if type(cfg[key]) not in (float, int) or not math.isfinite(cfg[key]):
             raise ValueError(f"{key} must be a finite number")
     if min(cfg[k] for k in ("lr", "flow_lr", "clip", "split_scale")) <= 0:
@@ -142,12 +152,10 @@ def configure(options):
         raise ValueError("Use nonnegative ess_weight and ess_prefix_mix in [0, 1]")
     if cfg["ess_prefix_mix"] and not cfg["ess_weight"]:
         raise ValueError("ess_prefix_mix requires a positive ess_weight")
-    if cfg["ess_window"]:
-        if not cfg["ess_weight"] or cfg["ess_prefix_mix"]:
-            raise ValueError("ess_window needs positive ess_weight and full trajectories only")
-        if (not cfg["replay"] or cfg["capacity"] < cfg["ess_window"] or
-                cfg["replay_mode"] not in ("high_weight", "uniform_fifo")):
-            raise ValueError("ess_window requires an active FIFO replay buffer of at least its size")
+    if not 0 <= cfg["ess_gamma"] <= 1:
+        raise ValueError("ess_gamma must be in [0, 1]")
+    if cfg["ess_gamma"] and (not cfg["ess_weight"] or cfg["ess_prefix_mix"]):
+        raise ValueError("ess_gamma needs positive ess_weight and zero ess_prefix_mix")
     if cfg["ess_weight"]:
         if cfg["objective"] not in ("SubTB", "ConditionalSubTB"):
             raise ValueError("ess_weight requires SubTB or ConditionalSubTB")
@@ -267,8 +275,14 @@ def evaluation_plan():
 
 def normalize_checkpoint(recorded):
     """Translate historical checkpoints for comparison without rewriting their metadata."""
-    recorded = {"snp_bins": False, "snp_mix": 0.5, "files": LEGACY_FILES, "rollout_backend": DEFAULT_ROLLOUT_BACKEND,
+    recorded = {"progress_every": None, "snp_bins": False, "snp_mix": 0.5,
+                "files": LEGACY_FILES, "rollout_backend": DEFAULT_ROLLOUT_BACKEND,
                 "clip_mode": TRAINING_DEFAULTS["clip_mode"], **TRACE_DEFAULTS, **CONDITIONAL_DEFAULTS, **recorded}
+    # The first adaptive ESS checkpoints stored the disabled options of
+    # two retired experiments. Never reinterpret enabled options on resume.
+    for key in RETIRED_SETTINGS:
+        if recorded.pop(key, 0) != 0:
+            raise ValueError(f"Checkpoint uses retired setting {key}. Use its original checkout.")
     if "arm" not in recorded:
         return recorded
     old = dict(recorded)
@@ -292,11 +306,11 @@ def training_identity(settings):
 # Earlier launchers and the original fixed-settings engine are compatible
 # after comparing the effective settings and validating the remaining sources.
 COMPATIBLE_SOURCES = {
-    "policy/__init__.py": {"c05d0d922943de78058220f8190d070c2f7bafb4e98bc5434edf73b7579e5201"},
-    "gfn/conditional.py": {"3a681f4bdf109583ae3f941ca327fea09ffd508586762a33dc95b3a2dd7af7dd"},
-    "gfn/rolling.py": {"23803b2a8d0c6a99df44ae4718881f4b753be3b25f152a0367937fa1909a0fbf"},
-    "training/tensor_rollout.py": {"c71bef607d7c56f302f08827e467579d630f1d420dece4fe39a0713e6b8fae61"},
     "fit.py": {
+        "f207f145d927392af751a3e6d8ba0f807c2bd55c5079733ccdfcea39909aa9a4",
+        "7d8905a56c871e3cf946de3a465db16c03408a737d3a3b9db9c92908b0d502a2",
+        "0dfdc36185ef676d6aa50471cd2ba30c6e697fa940338e53761253a95e2d2b8b",
+        "269b0705056ae2f16b9b4cc6b9a9d873df19b90ca630596fa51794033d4c79e1",
         "ed8377a471ea114d7b7945fb588ebf0c62a16ceb958c6a90c818d4da1e93566f",
         "20ef21cdad20141c1957ac5d245be284061f72521234d43062ad778c0be73112",
         "106f40940fed52deef4fe6f02e9f6e94615f0d07bf86934b79b12b528fec6c22",
@@ -308,7 +322,10 @@ COMPATIBLE_SOURCES = {
         "977f887c6cd314ce6783c967e7c8cb2afd9eaef8fdee943c003b2cdb9bc00e81",
     },
     "configuration.py": {
-        "accd23461ebcc395a9267a8ced82271082a5cff7b5eecd7eb1e7de655e95e904",
+        "0f4f8861ce804d90df5d6964f43da5637b64e01b6944daa0704a9d2154a60196",
+        "d30e86576719dfc503f6d37cfd4804a99c11c5e1eff38ed0a3e8c1702199a6d4",
+        "431b1b29ae8ed5b5da7e65aba29f98bd04fed534cf7f8defbe42375f51779624",
+        "5c1075833188667cf24c880389d24d058080e03615fb1506e49babbcfd5c2845",
         "e1a61af4ff700260c61c95729119969082c276bacf65c108da4df1b1ec580f56",
         "7eb2bc1742954b3e0ae63847c27851002dd906d0791aeaa3ec7f955b48b7ba93",
         "358bb23bd8f8b7a7ce5d8f4f01fc32bd322d60a1ea000c517d5e63ea04898eb4",
@@ -322,8 +339,27 @@ COMPATIBLE_SOURCES = {
         "26274140461a0b28500138a17ee9a1a455fe57df7915d88e74cca51f6782f158",
         "014b2266553f8afa09aec5b1afa9060aa9af9e307dcf98faf2e88cea4fe3f661",
     },
+    # Trace collection is optional. Existing SubTB runs use the same scorer,
+    # and changed auxiliary losses still have independent source checks.
+    "training/tensor_rollout.py": {
+        "05d6306f237500eb2a4d9ad3e63468bc316495375c2c3466e181ebda8a9367fc",
+        "c71bef607d7c56f302f08827e467579d630f1d420dece4fe39a0713e6b8fae61",
+    },
+    # The conditional KL and sampling of pair positions are unchanged.
+    "gfn/conditional.py": {
+        "6311a20a49d77b57afa8abd733c777ea165c03464068363371762024f03e1cbf",
+    },
+    "gfn/tempering.py": {
+        "cc56f62b88c445b8c4a2c3d95a3ceb23908b283e41c870b73ff5e114de3d60f2",
+    },
+    "training/replay.py": {
+        "dbd01156028c710dad71246630533fc4aea48b2f78beedd921b9e6c0bf68e0bb",
+    },
     "training/engine.py": {
-        "acd800c4974b123146f11162f4414c5ce6e105099904c7156518ae92767f6345",
+        "1594350976946aad295fc442e65f2f711740aac9fa03bd0ffc95a117be5e970a",
+        "5db7666c2b29b88baaa3ac3f9034790f6c79849e300690923ff9bc876ffb8216",
+        "2265c2a337d75429813a1930148c40b53f16f2c51b2dc3baa7704408dc5af8f9",
+        "c1c0bf2c6d9ab2075ea89c9eee5b79566de08f006eb8dbb748616d102a6176b8",
         "e49894db6568a8d5d17437fb0835af702b084e8af800374911fbcf0f4b6476c2",
         "d6a894f74c902908a130c38e0a47abb29ca9498a9a10bfb94e97fbc0d673a4d8",
         "182b5fe79d9f0b600090b7c09eea7772f5ed4cb1413fd6de5cdf63703b1a6545",

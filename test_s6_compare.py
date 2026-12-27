@@ -12,7 +12,7 @@ from training import network
 
 
 def test_paired_s6_banks(tmp_path, monkeypatch):
-    cfg = training_settings(1, device="cpu", config=load_config(ROOT / "configs/s6-snp-rolling.yaml"))
+    cfg = training_settings(1, device="cpu", config=load_config(ROOT / "configs/s6-snp-adaptive-ess.yaml"))
     cfg["data"] = "simulation-training-data-must-not-be-used.jsonl"
     ck = tmp_path / "policy.pt"
     torch.save(dict(config=cfg, model=network(cfg).state_dict(), step=1), ck)

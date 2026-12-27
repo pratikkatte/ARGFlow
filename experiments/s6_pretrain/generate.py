@@ -78,7 +78,7 @@ def _write(root, split, count, pool):
     return dict(count=count, sha256=digest.hexdigest())
 
 
-def generate(out, *, train_size=5000, valid_size=500, workers=1):
+def generate(out, *, train_size=59000, valid_size=5000, workers=1):
     """Publish a new complete dataset. Worker count and scheduling do not affect bytes."""
     if min(train_size, valid_size, workers) < 1:
         raise ValueError("Split sizes and workers must be positive")
@@ -140,8 +140,8 @@ def load_dataset(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="New directory, e.g. results/s6-sim")
-    parser.add_argument("--train-size", type=int, default=5000)
-    parser.add_argument("--valid-size", type=int, default=500)
+    parser.add_argument("--train-size", type=int, default=59000)
+    parser.add_argument("--valid-size", type=int, default=5000)
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
     digest = generate(**vars(args))

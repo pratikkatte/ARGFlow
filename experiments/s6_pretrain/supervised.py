@@ -18,7 +18,7 @@ from .cached import build_cache, cached_loss
 from .generate import (MODEL_SEED, S6, TARGET_SEED, TRAIN_SEED, VALID_SEED,
                        example, load_dataset)
 
-PROFILE = ROOT / "configs/s6-snp-rolling.yaml"
+PROFILE = ROOT / "configs/s6-snp-adaptive-ess.yaml"
 SOURCES = ("experiments/s6_pretrain/supervised.py", "experiments/s6_pretrain/cached.py",
            "experiments/s6_pretrain/generate.py", "configuration.py", "environment/__init__.py",
            "policy/__init__.py", "policy/features.py", "policy/snp.py", "simulation/hudson.py",
@@ -68,8 +68,8 @@ def _data(data_dir, train_size, valid_size):
             if size is not None and size != len(rows):
                 raise ValueError("Requested split size differs from the data manifest")
         return train, valid, digest
-    train_size = 5000 if train_size is None else train_size
-    valid_size = 500 if valid_size is None else valid_size
+    train_size = 59000 if train_size is None else train_size
+    valid_size = 5000 if valid_size is None else valid_size
     if min(train_size, valid_size) < 1:
         raise ValueError("Expected positive split sizes")
     train = [example("train", i) for i in range(train_size)]
@@ -81,7 +81,7 @@ def _data(data_dir, train_size, valid_size):
     return train, valid, digest.hexdigest()
 
 
-def pretrain(out, *, train_size=None, valid_size=None, epochs=10, batch=16, chunk=None,
+def pretrain(out, *, train_size=None, valid_size=None, epochs=500, batch=128, chunk=None,
              device="cpu", lr=1e-3, data_dir=None, workers=0, cache="auto", cache_mib=0,
              resume=False, wandb_project=None):
     """Fit or resume at an epoch boundary. Both paths use complete-history likelihoods."""
@@ -94,7 +94,7 @@ def pretrain(out, *, train_size=None, valid_size=None, epochs=10, batch=16, chun
     if min(epochs, batch, chunk) < 1 or min(workers, cache_mib) < 0 or not 0 < lr < math.inf:
         raise ValueError("Check sizes, workers, cache limit and learning rate")
     if cache == "auto":
-        cache = "cuda" if gpu else "off"
+        cache = "cpu" if gpu else "off"
     if cache not in ("cpu", "cuda", "off") or (cache == "cuda" and not gpu):
         raise ValueError("Use a compatible cache and training device")
     if not resume and out.exists():
@@ -224,16 +224,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--data-dir", type=Path, help="Directory from experiments.s6_pretrain.generate")
-    parser.add_argument("--train-size", type=int, help="Default 5000 or use dataset manifest")
-    parser.add_argument("--valid-size", type=int, help="Default 500 or use dataset manifest")
-    parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--train-size", type=int, help="Default 59000 or use dataset manifest")
+    parser.add_argument("--valid-size", type=int, help="Default 5000 or use dataset manifest")
+    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--chunk", type=int, help="States per pass, default 2048 CUDA, 256 CPU")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--lr", type=float, default=.001)
     parser.add_argument("--workers", type=int, default=0, help="Parallel workers for feature preparation")
     parser.add_argument("--cache", choices=("auto", "cuda", "cpu", "off"), default="auto",
-                        help="auto caches in GPU memory on CUDA and uses the reference scorer on CPU")
+                        help="auto caches in host memory on CUDA and uses the reference scorer on CPU")
     parser.add_argument("--cache-mib", type=int, default=0, help="Optional feature cache size limit")
     parser.add_argument("--resume", action="store_true", help="Continue through --epochs total epochs")
     parser.add_argument("--wandb-project", help="Opt in to W&B tracking for pretraining")
