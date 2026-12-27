@@ -13,6 +13,7 @@ import torch
 
 import biology
 from environment import read_data
+from evaluation.calibration import LEVELS
 from evaluation.run import validate_inputs
 from evaluation.uncertainty import _blocks
 from importance import log_weights
@@ -22,14 +23,39 @@ from training.paths import rollout
 from training.tensor_rollout import make_runner
 
 
-def tmrca_rmse(truth, draws, weights):
-    """RMSE of the direct and SNIS means, over every pair and genomic span."""
+def tmrca_metrics(truth, draws, weights):
+    """Pairwise TMRCA RMSE and equal-tailed coverage, weighted by genomic span."""
+    methods = ("direct", "snis")
+    fields = ["tmrca_rmse", *(f"coverage_{round(100 * level)}" for level in LEVELS)]
+    if truth is None:
+        return {f"{method}_{field}": None for method in methods for field in fields}
+
     mass = np.column_stack((np.full(len(draws), 1 / len(draws)), weights))
+    alpha = (1 - np.asarray(LEVELS)) / 2
     error = np.zeros(2)
+    covered = np.zeros((2, len(LEVELS)))
     for widths, times in _blocks([truth, *draws]):
-        residual = times[:, 1:] @ mass - times[:, :1]
+        actual, samples = times[:, :1], times[:, 1:]
+        residual = samples @ mass - actual
         error += widths @ np.square(residual)
-    return np.sqrt(error / (truth.length * truth.tm.shape[1])).tolist()
+        # Test inclusive endpoints without sorting. For left-inverse quantiles,
+        # Q(a) <= t <= Q(1-a) iff F(t) >= a and F(t-) < 1-a, including ties.
+        below = (samples < actual) @ mass
+        through = (samples <= actual) @ mass
+        inside = ((through[:, :, None] >= alpha - 1e-13) &
+                  (below[:, :, None] < 1 - alpha - 1e-13))
+        covered += np.sum(widths[:, None, None] * inside, axis=0)
+
+    total = truth.length * truth.tm.shape[1]
+    values = np.column_stack((np.sqrt(error / total), covered / total))
+    return {f"{method}_{field}": float(value) for method, row in zip(methods, values)
+            for field, value in zip(fields, row)}
+
+
+def tmrca_rmse(truth, draws, weights):
+    """Return the direct and SNIS errors for callers that only need RMSE."""
+    scores = tmrca_metrics(truth, draws, weights)
+    return [scores["direct_tmrca_rmse"], scores["snis_tmrca_rmse"]]
 
 
 @torch.no_grad()
@@ -74,13 +100,12 @@ def evaluate(checkpoint, draws, batch, master):
             projections.extend(biology.project(panel, e) for e in events)
 
     weights, metrics = weight_summary(logw)
-    direct = snis = None
+    truth = None
     if timed:
         _, actual = validate_inputs(data, truth_file)
         truth = biology.project(panel, actual["events"])
-        direct, snis = tmrca_rmse(truth, projections, weights)
     return dict(seed=seed, step=step, master=master, batch=batch, **metrics,
-                direct_tmrca_rmse=direct, snis_tmrca_rmse=snis)
+                **tmrca_metrics(truth, projections, weights))
 
 
 def record(path, row):
@@ -104,8 +129,16 @@ def format_metrics(row):
     rmse = "n/a"
     if row["direct_tmrca_rmse"] is not None:
         rmse = f"direct {row['direct_tmrca_rmse']:.4f}, SNIS {row['snis_tmrca_rmse']:.4f}"
+    coverage = []
+    for method, label in (("direct", "direct"), ("snis", "SNIS")):
+        scores = []
+        for level in LEVELS:
+            value = row.get(f"{method}_coverage_{round(100 * level)}")
+            if value is not None:
+                scores.append(f"{level:.0%}={value:.1%}")
+        coverage.append(f"{label} coverage " + ("  ".join(scores) or "n/a"))
     return progress_line(f"eval seed {row['seed']}  step {row['step']}  TMRCA RMSE {rmse}",
-                         weight_text(row))
+                         *coverage, weight_text(row))
 
 
 def main():
