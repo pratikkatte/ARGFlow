@@ -85,3 +85,24 @@ def test_independent_pretraining_and_paired_fits(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="independent"):
         finetune.run(tmp_path / "leak", initial_policy=checkpoint, pilot=True)
     assert not (tmp_path / "leak").exists()
+
+
+def test_pretraining_wandb_resume(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from experiments.s6_pretrain.supervised import pretrain
+
+    calls, steps = [], []
+
+    def init(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(log=lambda row, step: steps.append(step), finish=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "wandb", SimpleNamespace(init=init, Settings=dict))
+    monkeypatch.delenv("WANDB_MODE", raising=False)
+    opts = dict(train_size=2, valid_size=1, batch=2, wandb_project="demo")
+    pretrain(tmp_path / "pretrain", epochs=1, **opts)
+    pretrain(tmp_path / "pretrain", epochs=2, resume=True, **opts)
+    assert calls[0]["id"] == calls[1]["id"]
+    assert all(c["resume"] == "allow" and c["project"] == "demo" for c in calls)
+    assert steps == [0, 1, 2]

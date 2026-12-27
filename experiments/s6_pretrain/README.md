@@ -8,6 +8,7 @@ Use the repository root and a Python 3.10+ environment with the packages in `req
 
 ```bash
 python -m pytest -q test_s6_cache.py test_tensor_conditional.py
+wandb login
 bash experiments/s6_pretrain/run_cuda.sh results/s6-smoke --smoke
 bash experiments/s6_pretrain/run_cuda.sh results/s6-full
 ```
@@ -36,7 +37,7 @@ Pretraining caches fixed simulation features once. It retains all possible event
 
 The full run streams cached features from host RAM to CUDA. A 32-history sample suggests about 69 GiB for the full cache alone. Allow additional RAM for histories and workers, or set `CACHE=off` to recompute features.
 
-The GPU cache has a tensor payload limit of half the free device memory at startup. Set `--cache-mib` to tighten the limit. Use `--cache cpu` to stream host features with pinned buffers or `--cache off` to recompute full menus on every pass. Use `--workers 0` on the supervised command for serial packing. Add `--wandb-project PROJECT` to that command for optional pretraining metrics if W&B is installed and configured. The launcher uses local logs by default.
+The GPU cache has a tensor payload limit of half the free device memory at startup. Set `--cache-mib` to tighten the limit. Use `--cache cpu` to stream host features with pinned buffers or `--cache off` to recompute full menus on every pass. Use `--workers 0` on the supervised command for serial packing. Add `--wandb-project PROJECT` to that command for optional pretraining metrics if W&B is installed and configured. The launcher enables W&B for both stages by default. It logs pretraining metrics each epoch and follows fine-tuning and evaluation metrics in a separate run. Both use project `ARGFlow` unless overridden with `WANDB_PROJECT`. Set `WANDB_ENTITY` to choose a team. Online resumes reuse each stage’s run ID. Use `WANDB_MODE=offline` for local W&B runs or `WANDB_MODE=disabled` for JSONL only. Standalone fine-tuning also accepts `--wandb-project PROJECT`.
 
 During target adaptation, the model uses conditional SubTB and adaptive ESS with 128 paths per update, including 32 replay paths once the 4,096-path FIFO fills. The conditional loss reuses tensor snapshots for legal adjacent swaps and falls back to sparse scoring when a snapshot is unavailable or a swap exceeds tensor capacity. The loss coefficients and adaptive tempering match the S6 adaptive ESS profile.
 

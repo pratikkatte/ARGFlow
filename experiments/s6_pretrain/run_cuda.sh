@@ -44,6 +44,12 @@ if [[ $smoke == 1 ]]; then
     stop=34  # Exercise replay after the first 32 updates.
 fi
 
+tracking=()
+if [[ ${WANDB_MODE:-online} != disabled ]]; then
+    tracking=(--wandb-project "${WANDB_PROJECT:-ARGFlow}")
+    "$py" -c 'import wandb'
+fi
+
 # Fail early on a CPU-only node or a numerical mismatch.
 "$py" -m experiments.s6_pretrain.benchmark --device cuda --batch "$batch" --chunk "$chunk"
 if [[ $resume == 0 ]]; then
@@ -55,7 +61,7 @@ pre=(--device cuda)
 if [[ $resume == 1 && -f "$run/pretrain/latest.pt" ]]; then
     pre+=(--resume)
 fi
-"$py" -m experiments.s6_pretrain.supervised "$run/pretrain" \
+"$py" -m experiments.s6_pretrain.supervised "$run/pretrain" "${tracking[@]}" \
     --data-dir "$run/data" --train-size "$train" --valid-size "$valid" \
     --workers "$workers" --cache "$cache" --epochs "$epochs" --batch "$batch" --chunk "$chunk" "${pre[@]}"
 
@@ -64,7 +70,7 @@ if [[ $resume == 1 && -f "$run/warm/latest.pt" ]]; then
     fine=(--resume)
     if [[ $smoke == 1 ]]; then stop=35; fi
 fi
-"$py" -m experiments.s6_pretrain.finetune "$run/warm" --stop "$stop" "${fine[@]}"
+"$py" -m experiments.s6_pretrain.finetune "$run/warm" "${tracking[@]}" --stop "$stop" "${fine[@]}"
 if [[ $stop == 34 ]]; then
-    "$py" -m experiments.s6_pretrain.finetune "$run/warm" --resume --stop 35
+    "$py" -m experiments.s6_pretrain.finetune "$run/warm" "${tracking[@]}" --resume --stop 35
 fi

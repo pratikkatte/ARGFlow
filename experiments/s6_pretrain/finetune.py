@@ -1,6 +1,10 @@
 """Start a paired S6 fit, using either fresh weights or a supervised policy."""
 import argparse
+import fcntl
 import hashlib
+import subprocess
+import sys
+from contextlib import contextmanager
 import json
 import time
 from pathlib import Path
@@ -34,7 +38,32 @@ def settings(out, seed, pilot):
     return cfg
 
 
-def run(out, *, initial_policy=None, seed=1, pilot=False, stop=None, resume=False):
+@contextmanager
+def follow_metrics(out, project, stop):
+    if not project:
+        yield
+        return
+    # The follower watches the same advisory lock as fit.py.
+    with out.with_name(out.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        tracker = subprocess.Popen(
+            [sys.executable, "-B", "-u", "wandb_metrics.py", str(out.resolve()),
+             "--follow", "--project", project, "--stop", str(stop)],
+            cwd=ROOT, stdin=subprocess.DEVNULL)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            try:
+                tracker.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                tracker.kill()
+                tracker.wait()
+            if tracker.returncode:
+                print("W&B follower failed. Local metrics are available for backfill.", file=sys.stderr)
+
+
+def run(out, *, initial_policy=None, seed=1, pilot=False, stop=None, resume=False, wandb_project=None):
     cfg = settings(out, seed, pilot)
     if stop is not None and not 1 <= stop <= cfg["steps"]:
         raise ValueError("Stop must be within the configured schedule")
@@ -89,8 +118,9 @@ def run(out, *, initial_policy=None, seed=1, pilot=False, stop=None, resume=Fals
               f"max weight {row['max_weight']:.2%}", flush=True)
 
     start = time.perf_counter()
-    train({} if resume else cfg, initial_policy=initial_policy, resume=latest, stop=stop,
-          monitor_every=0 if pilot else evaluation["monitor_every"], on_monitor=monitor)
+    with follow_metrics(out, wandb_project, stop or cfg["steps"]):
+        train({} if resume else cfg, initial_policy=initial_policy, resume=latest, stop=stop,
+              monitor_every=0 if pilot else evaluation["monitor_every"], on_monitor=monitor)
     if gpu:
         torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
@@ -110,6 +140,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--initial-policy", type=Path, help="Omit for the from-scratch arm")
+    parser.add_argument("--wandb-project", help="Mirror training and evaluation metrics to W&B")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--pilot", action="store_true", help="Use the smaller CPU batch and replay settings")
     parser.add_argument("--stop", type=int, help="Pause without shortening the 5,000-step LR schedule")

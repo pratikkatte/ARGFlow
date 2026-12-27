@@ -3,6 +3,8 @@ import argparse
 import hashlib
 import json
 import math
+import os
+import uuid
 import time
 from pathlib import Path
 
@@ -162,7 +164,16 @@ def pretrain(out, *, train_size=None, valid_size=None, epochs=500, batch=128, ch
     log_path = out / "history.jsonl"
     # Recovery is authoritative if an interruption occurred during log writes.
     log_path.write_text("".join(json.dumps(r, allow_nan=False) + "\n" for r in history))
-    tracker = wandb.init(project=wandb_project, name=out.name, config=settings) if wandb_project else None
+    tracker = None
+    if wandb_project:
+        identity = out / "wandb_id"
+        if not identity.exists():
+            identity.write_text(uuid.uuid4().hex[:16])
+        offline = os.environ.get("WANDB_MODE") in ("offline", "disabled", "dryrun")
+        tracker = wandb.init(project=wandb_project, name=f"{out.parent.name}-{out.name}",
+                             id=identity.read_text().strip(), resume=None if offline else "allow",
+                             config=settings, settings=wandb.Settings(console="off", disable_git=True,
+                                                                       disable_code=True))
 
     def objective(examples, backward):
         if cache == "off":

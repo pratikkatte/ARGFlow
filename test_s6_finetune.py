@@ -77,3 +77,23 @@ def test_pilot_resume_checks_manifest_and_incremental_throughput(tmp_path, monke
     with pytest.raises(ValueError, match="inputs have changed"):
         finetune.run(out, pilot=True, stop=5, resume=True)
     assert finetune.read_checkpoint(out / "latest.pt")["step"] == 4
+
+
+def test_wandb_follower_unlocks_before_flush(tmp_path, monkeypatch):
+    from wandb_metrics import training_active
+
+    out = tmp_path / "warm"
+
+    def start(command, **kwargs):
+        assert training_active(out)
+        assert command[-4:] == ["--project", "demo", "--stop", "35"]
+
+        def wait(timeout):
+            assert not training_active(out)
+
+        return SimpleNamespace(wait=wait, returncode=0)
+
+    monkeypatch.setattr(finetune.subprocess, "Popen", start)
+    with finetune.follow_metrics(out, "demo", 35):
+        assert training_active(out)
+    assert not training_active(out)
