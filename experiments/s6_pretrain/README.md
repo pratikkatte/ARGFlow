@@ -4,10 +4,10 @@ This experiment tests whether an encoder and policy trained on independent draws
 
 ## Run on a CUDA server
 
-Use the repository root and a Python 3.10+ environment with the packages in `requirements.txt` and CUDA-enabled PyTorch. Allocate one GPU. The existing [S6 adaptive ESS profile](../../configs/s6-snp-adaptive-ess.yaml) targets an 80 GB A100. Keep run directories on persistent storage when resuming across jobs.
+Use the repository root and a Python 3.10+ environment with the packages in `requirements.txt` and CUDA-enabled PyTorch. Allocate one GPU. The [S6 SubTB profile](../../configs/s6-snp.yaml) targets an 80 GB A100. Keep run directories on persistent storage when resuming across jobs.
 
 ```bash
-python -m pytest -q test_s6_cache.py test_tensor_conditional.py
+python -m pytest -q test_s6_cache.py test_s6_pretrain.py test_s6_finetune.py
 wandb login
 bash experiments/s6_pretrain/run_cuda.sh results/s6-smoke --smoke
 bash experiments/s6_pretrain/run_cuda.sh results/s6-full
@@ -39,7 +39,7 @@ The full run streams cached features from host RAM to CUDA. A 32-history sample 
 
 The GPU cache has a tensor payload limit of half the free device memory at startup. Set `--cache-mib` to tighten the limit. Use `--cache cpu` to stream host features with pinned buffers or `--cache off` to recompute full menus on every pass. Use `--workers 0` on the supervised command for serial packing. Add `--wandb-project PROJECT` to that command for optional pretraining metrics if W&B is installed and configured. The launcher enables W&B for both stages by default. It logs pretraining metrics each epoch and follows fine-tuning and evaluation metrics in a separate run. Both use project `ARGFlow` unless overridden with `WANDB_PROJECT`. Set `WANDB_ENTITY` to choose a team. Online resumes reuse each stage’s run ID. Use `WANDB_MODE=offline` for local W&B runs or `WANDB_MODE=disabled` for JSONL only. Standalone fine-tuning also accepts `--wandb-project PROJECT`.
 
-During target adaptation, the model uses conditional SubTB and adaptive ESS with 128 paths per update, including 32 replay paths once the 4,096-path FIFO fills. The conditional loss reuses tensor snapshots for legal adjacent swaps and falls back to sparse scoring when a snapshot is unavailable or a swap exceeds tensor capacity. The loss coefficients and adaptive tempering match the S6 adaptive ESS profile.
+Both scratch and pretrained runs use plain SubTB with `lam: 0.99` for target adaptation. The full profile uses 128 paths per update, including 32 replay paths once the 4,096-path buffer fills. Conditional KL and ESS penalties are off. ESS measures sampling efficiency during evaluation.
 
 | Output under the run directory | Contents |
 |---|---|
@@ -63,7 +63,7 @@ Account for the extra supervised computation when comparing wall time. For a fix
 
 ## Historical CPU pilot results
 
-These results used rolling ESS at commit `be4e185`. Current runs use adaptive ESS.
+These results used rolling ESS at commit `be4e185`. New runs use plain SubTB with `lam: 0.99`.
 
 The 512 training panels contained 65,734 actions. The 64 validation panels contained 8,100 actions. Over four epochs (128 optimizer steps) the validation negative log likelihood fell from 6.615 to 6.374 nats per action. Epoch 4 had the lowest validation loss. The model has 42,383 parameters in both arms.
 
@@ -105,7 +105,7 @@ The full 90326 simulation seed is excluded during supervised training and checkp
 
 The pretraining objective sums the negative log action probabilities within each complete history and averages over histories. The separate validation split selects the epoch with the lowest mean negative log probability per history. The flow head is inactive. Fine-tuning transfers the encoder and policy weights only. Both arms use the same seed for a fresh flow head, analytical flow prior, empty replay and optimizer initialization. Neither the adaptation nor the importance sampling evaluation reads the target genealogy.
 
-## Run the CPU pilot with adaptive ESS
+## Run the CPU pilot with SubTB
 
 Run from the project root in the ARGFlow Python environment. Use a new directory for a new comparison.
 

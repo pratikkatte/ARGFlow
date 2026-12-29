@@ -20,7 +20,7 @@ from .cached import build_cache, cached_loss
 from .generate import (MODEL_SEED, S6, TARGET_SEED, TRAIN_SEED, VALID_SEED,
                        example, load_dataset)
 
-PROFILE = ROOT / "configs/s6-snp-adaptive-ess.yaml"
+PROFILE = ROOT / "configs/s6-snp.yaml"
 SOURCES = ("experiments/s6_pretrain/supervised.py", "experiments/s6_pretrain/cached.py",
            "experiments/s6_pretrain/generate.py", "configuration.py", "environment/__init__.py",
            "policy/__init__.py", "policy/features.py", "policy/snp.py", "simulation/hudson.py",

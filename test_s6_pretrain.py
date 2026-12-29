@@ -76,7 +76,9 @@ def test_independent_pretraining_and_paired_fits(tmp_path, monkeypatch):
     for key in ("scratch", "warm"):
         args = finetune.settings(tmp_path / key, seed=1, pilot=True)
         assert args["data"] == "data/S6/test.jsonl"
-        assert args["objective"] == "ConditionalSubTB" and args["ess_gamma"] == 0.1
+        assert (args["objective"], args["lam"]) == ("SubTB", .99)
+        assert args["conditional_weight"] == args["tb_weight"] == 0.
+        assert args["ess_weight"] == args["ess_gamma"] == args["ess_prefix_mix"] == 0.
         assert args["steps"] == args["decay_steps"] == 5000
     with pytest.raises(FileExistsError):
         finetune.run(tmp_path, initial_policy=checkpoint, pilot=True)

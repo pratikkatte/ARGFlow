@@ -51,14 +51,18 @@ def test_configured_settings():
     assert training_settings(seed)["device"] == config["training"]["device"]
 
 
-def test_adaptive_default_matches_s6():
+def test_default_s6_uses_plain_subtb():
     cfg = load_config()
-    profile = load_config(CONFIG.parent / "configs/s6-snp-adaptive-ess.yaml")
+    profile = load_config(CONFIG.parent / "configs/s6-snp.yaml")
     assert cfg["seeds"] == [1]
-    assert training_settings(1, config=cfg) == training_settings(1, config=profile)
+    assert cfg["variant"] == "subtb"
+    assert cfg["observation"] == profile["observation"]
     assert cfg["evaluation"] == profile["evaluation"]
     tr = cfg["training"]
-    assert (tr["objective"], tr["ess_weight"], tr["ess_gamma"]) == ("ConditionalSubTB", 1., .1)
+    assert tr == dict(profile["training"], conditional_weight=0., log_every=1, progress_every=10)
+    assert (tr["objective"], tr["lam"]) == ("SubTB", .99)
+    assert tr["conditional_weight"] == tr["tb_weight"] == 0.
+    assert tr["ess_weight"] == tr["ess_gamma"] == tr["ess_prefix_mix"] == 0.
     assert (tr["snp_bins"], tr["split_scale"], tr["replay_mode"]) == (True, .25, "high_weight")
     assert (tr["log_every"], tr["progress_every"]) == (1, 10)
 
@@ -197,7 +201,7 @@ def test_cpu_resume_and_replay(tmp_path):
     cfg["observation"] = "data/S4/test.jsonl"
     cfg["training"].update(wide_lineages=22, wide_intervals=48,
                            batch=8, accum=1, capacity=256, replay=2, explore=0,
-                           rollout_backend="sparse", log_every=25, progress_every=None, ess_gamma=.25,
+                           rollout_backend="sparse", log_every=25, progress_every=None,
                            replay_mode="high_weight", steps=5000, decay_steps=None)
     path = tmp_path / "replay.yaml"
     path.write_text(yaml.safe_dump(cfg))
@@ -209,6 +213,8 @@ def test_cpu_resume_and_replay(tmp_path):
     rows = saved['history']
     assert saved['step'] == 33
     assert [row['step'] for row in rows] == [25, 32, 33]
+    assert all({"conditional_kl", "ess_loss", "ess_beta", "ess_tempered"}.isdisjoint(row)
+               for row in rows)
     assert saved['scheduler']['last_epoch'] == 33
     assert saved['config']['decay_steps'] == 5000
     assert (saved['config']['wide_lineages'], saved['config']['wide_intervals']) == (22, 48)

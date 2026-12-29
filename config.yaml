@@ -1,12 +1,12 @@
-# S6 ConditionalSubTB with adaptive tempering on fresh policy draws.
-# For a small CPU fit, pass --config configs/s4-adaptive-ess-5k.yaml.
+# S6 SubTB with lambda 0.99.
+# For a small CPU fit, pass --config configs/s4-subtb-5k.yaml.
 seeds: [1]
 all_seeds: false
 observation: data/S6/test.jsonl
 
 output_dir: results
-run: s6-snp-quarter-adaptive-ess-5k-b128-wide24x64
-variant: adaptive-ess
+run: s6-snp-quarter-subtb-5k-b128-wide24x64
+variant: subtb
 paths:
   runs: runs                    # Use "." to put named runs directly under output_dir
   train: train                  # Directory for checkpoints and training logs
@@ -36,14 +36,13 @@ training:
   snp_mix: 0.5
   split_scale: 0.25
   amp: false
-  objective: ConditionalSubTB
-  conditional_weight: 10.0
-  conditional_pairs: 8
-  ess_weight: 1.0
-  ess_prefix_mix: 0.0  # Use complete histories for the ESS penalty.
-  ess_gamma: 0.1  # Keep the ESS of tempered weights above 10% of fresh draws.
+  objective: SubTB
   lam: 0.99
   tb_weight: 0.0
+  conditional_weight: 0.0
+  ess_weight: 0.0
+  ess_prefix_mix: 0.0
+  ess_gamma: 0.0
   lr: 0.001
   flow_lr: 0.002
   decay_steps: null  # Use all 5,000 updates for cosine decay.

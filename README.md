@@ -1,18 +1,17 @@
 # ARGFlow
 
-## S6 with adaptive ESS
+## S6 with SubTB
 
-The [default configuration](config.yaml) trains ConditionalSubTB with an adaptive ESS penalty on S6. It uses seed 1, SNP-informed breakpoints, `snp_mix: 0.5`, `split_scale: 0.25` and 5,000 CUDA updates. The [S6 profile](configs/s6-snp-adaptive-ess.yaml) also offers seed 2 via `--seed 2`. Use [S4](configs/s4-adaptive-ess-5k.yaml) for a small CPU fit.
+The [default configuration](config.yaml) trains S6 with plain SubTB at `lam: 0.99`. Conditional KL and ESS penalties are off. ESS is logged as a sampling diagnostic. Training uses complete rollouts and replay without particle filtering. It uses seed 1, SNP-informed breakpoints, `snp_mix: 0.5`, `split_scale: 0.25` and 5,000 CUDA updates. The [S6 SubTB profile](configs/s6-snp.yaml) also offers seed 2 via `--seed 2`. Use [S4](configs/s4-subtb-5k.yaml) for a small CPU fit.
 
 ```bash
 python fit.py --dry-run
 python fit.py
-python fit.py --config configs/s6-snp-adaptive-ess.yaml --seed 2
-python fit.py --config configs/s5-snp-adaptive-ess.yaml
-python fit.py --config configs/s4-adaptive-ess-5k.yaml
+python fit.py --config configs/s6-snp.yaml --seed 2
+python fit.py --config configs/s4-subtb-5k.yaml
 ```
 
-The default fit lives in `results/runs/s6-snp-quarter-adaptive-ess-5k-b128-wide24x64/train/1/adaptive-ess/`. Repeating the command resumes a matching checkpoint. Use a distinct run name to start a new fit, for example `ARGFLOW_RUN=s6-repeat python fit.py --wandb`.
+The default fit lives in `results/runs/s6-snp-quarter-subtb-5k-b128-wide24x64/train/1/subtb/`. Repeating the command resumes a matching checkpoint. Use a distinct run name to start a new fit, for example `ARGFLOW_RUN=s6-repeat python fit.py --wandb`.
 
 ## S6 pretraining on CUDA
 
@@ -21,9 +20,9 @@ Run `bash experiments/s6_pretrain/run_cuda.sh results/s6-smoke --smoke` on an al
 ## SNP-informed S6 GPU training
 The S6 profile targets an 80 GB A100. It uses compiled rollouts, a cap of 50,000 decisions per path and 6 GiB per compact trace. Each update starts with a 14 × 16 graph and can expand to 24 × 64 and then 32 × 128. Training saves a local metrics row every update, reports to the console and optional W&B tracker every 10 updates, and saves a recovery checkpoint every 25. Every 500 updates it saves a snapshot and evaluates 1,024 fresh histories.
 
-### How adaptive ESS works
+### Optional adaptive ESS experiments
 
-The default objective is $L_{\mathrm{SubTB}} + 10\,L_{\mathrm{KL}} + L_{\mathrm{adaptive\ ESS}}$. The ESS term uses only fresh policy paths in each microbatch. Group paths by observation and skip groups with fewer than two draws. For a group of $N$ log importance weights $\ell_i$, use the temperature search from [Choi et al., Equation 15](https://arxiv.org/pdf/2510.11711#page=6) on **squared** weights. Choose the largest $\beta\in[0,1]$ satisfying
+The optional [S6 adaptive ESS profile](configs/s6-snp-adaptive-ess.yaml) uses $L_{\mathrm{SubTB}} + 10\,L_{\mathrm{KL}} + L_{\mathrm{adaptive\ ESS}}$. The ESS term uses only fresh policy paths in each microbatch. Group paths by observation and skip groups with fewer than two draws. For a group of $N$ log importance weights $\ell_i$, use the temperature search from [Choi et al., Equation 15](https://arxiv.org/pdf/2510.11711#page=6) on **squared** weights. Choose the largest $\beta\in[0,1]$ satisfying
 
 $$p_i(\beta)=\operatorname{softmax}(2\beta\ell)_i,\qquad \frac{1}{\sum_i p_i(\beta)^2}\geq\gamma N.$$
 
@@ -33,7 +32,7 @@ Hold $\beta$ fixed during backpropagation. The [loss](gfn/adaptive.py) gives a d
 - `ess_tempered` counts effective draws for this training term. With `ess_gamma: 0.1`, its floor is 12.8 for the first 32 updates (128 fresh paths). Once the 4,096-path buffer fills, the floor is 9.6 (96 fresh paths and 32 replayed from the top decile). S4 uses $\gamma=0.25$ because only six fresh paths remain after replay starts.
 - `ess_frac`, `max_weight` and independent checkpoint evaluations use the original importance weights. The training floor makes no guarantee about these metrics.
 
-For ordinary SubTB, use [S6 SubTB](configs/s6-snp.yaml) or [S4 SubTB](configs/s4-subtb-5k.yaml). S4 also has [conditional KL only](configs/s4-conditional-5k.yaml), [untempered ESS](configs/s4-ess-5k.yaml) and [prefix ESS](configs/s4-prefix-5k.yaml) controls. See the [S4 comparison](experiments/s4_ess5k/README.md) for evaluation commands and historical results.
+Adaptive ESS profiles are also available for [S5](configs/s5-snp-adaptive-ess.yaml) and [S4](configs/s4-adaptive-ess-5k.yaml). S4 also has [conditional KL only](configs/s4-conditional-5k.yaml), [untempered ESS](configs/s4-ess-5k.yaml) and [prefix ESS](configs/s4-prefix-5k.yaml) controls. See the [S4 comparison](experiments/s4_ess5k/README.md) for evaluation commands and historical results.
 
 ### Breakpoint proposals
 
@@ -58,7 +57,7 @@ When the active Conda environment contains PyTorch, `fit.py` and `sample.py` pre
 To try a few updates in a separate directory or use a different YAML file, run
 
 ```bash
-python fit.py --config configs/s4-adaptive-ess-5k.yaml --stop 3 --test-dir smoke-cpu
+python fit.py --config configs/s4-subtb-5k.yaml --stop 3 --test-dir smoke-cpu
 cp config.yaml my-fit.yaml
 # Edit my-fit.yaml, including the run name, before launching.
 python fit.py --config my-fit.yaml
@@ -76,7 +75,7 @@ The default file is beside `fit.py`. A relative `--config` path starts in the di
 | `training.objective` | Choose `SubTB`, `ConditionalSubTB`, `Hybrid`, `DB`, `TB` or `VI`. Use `Hybrid` to add `tb_weight` times TB to SubTB. VI needs `replay: 0` and `explore: 0`. |
 | `training.conditional_weight` | Multiplier on forward KL for `ConditionalSubTB` only. Set to zero to disable the KL term. Choose `SubTB` to skip swap scoring. |
 | `training.conditional_pairs` | Maximum number of adjacent positions tried per path, sampled without replacement. Illegal swaps are skipped. |
-| `training.ess_weight` | Nonnegative scaling of the second-moment penalty for `SubTB` or `ConditionalSubTB`. Set both `ess_weight` and `ess_gamma` to zero to disable the default penalty. Use at least two fresh policy draws of the same observation per microbatch. |
+| `training.ess_weight` | Nonnegative scaling of the second-moment penalty for `SubTB` or `ConditionalSubTB`. The default sets both `ess_weight` and `ess_gamma` to zero. With this penalty enabled, use at least two fresh policy draws of the same observation per microbatch. |
 | `training.ess_prefix_mix` | Fraction of the penalty assigned to prefixes at jumps 1, 4, 8 and 16. Zero uses complete paths only. Prefix estimates use the detached successor flow. |
 | `training.ess_gamma` | Minimum ESS fraction of tempered squared weights. Zero disables tempering. A positive value up to 1 requires positive `ess_weight` and zero `ess_prefix_mix`. |
 | `training.flow` | Choose `shared` for the state summary, `action_pool` to add legal action embeddings, `detached` to block flow gradients to the encoder, `separate` for a second encoder, or `source` for source-only predictions. |
@@ -129,7 +128,7 @@ python fit.py --wandb
 To attach to a fit already running without `--wandb`, run one follower in another shell. It uploads existing rows, follows new reports and exits when the fit releases its lock. Omit `--follow` for a one-time upload.
 
 ```bash
-python wandb_metrics.py results/runs/s6-snp-quarter-adaptive-ess-5k-b128-wide24x64/train/1/adaptive-ess --every 10 --follow
+python wandb_metrics.py results/runs/s6-snp-quarter-subtb-5k-b128-wide24x64/train/1/subtb --every 10 --follow
 ```
 
 The project defaults to `ARGFlow`. Set `WANDB_PROJECT` or `WANDB_ENTITY` to change the destination, or `WANDB_MODE=offline` to keep a local W&B run. Online resumes use the same run when the fit directory and original `config.json` are unchanged. Use only one follower per fit. The follower reads local JSONL files in a separate process. It sends scalar metrics and selected settings and leaves the training data, code and checkpoints on disk.
